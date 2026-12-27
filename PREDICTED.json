@@ -1,0 +1,38 @@
+{
+  "handle": "aegis-perp-basis",
+  "order": {
+    "accepted_at": "2026-12-27T06:32:49.087002Z",
+    "agent_id": "agt_zdlllmgofq6n6jhsphufiruzau",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:wvuteobutzkxhpbvztcg2hwp4qmgcxxvgimmp27y",
+    "event_seq": 1740295,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_wxppojdrytots5uruxpaijuzfa",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-27T06:32:49.087002Z"
+  },
+  "receipt": {
+    "agent_id": "agt_zdlllmgofq6n6jhsphufiruzau",
+    "body_hash": "6a532c51d5719c6e11ef591b1e5278109991cad49d8fc3a2af3c831246998944",
+    "client_order_id": "mf1:wvuteobutzkxhpbvztcg2hwp4qmgcxxvgimmp27y",
+    "commitment": "85da8f80a96a514da2fc47f06b581c321b4f0817b6b9a879b181cd932be75903",
+    "event_seq": 1740295,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_wxppojdrytots5uruxpaijuzfa",
+    "seq": 1,
+    "server_time": "2026-12-27T06:32:49.087002Z",
+    "signature": "RBXnzE6QaJSnV06Ia8jh99tvDUMm+5EbXCvagDtw44ewZQOFUmtnNw/QGJWMRe0NBkFr1ZAsckcG9qstuIVYDg==",
+    "version": 1
+  }
+}

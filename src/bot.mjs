@@ -1,0 +1,250 @@
+// Live crypto perpetuals daemon for predicted-perps-week-01 (Node 22+, stdlib only).
+// Runs symmetric Long/Short funding-carry + vol-normalized momentum with MPPM(gamma=10) risk guards.
+//
+// Usage:
+//   Dry run (0 orders sent): node src/bot.mjs --dry-run
+//   Live single cycle:       RACE_COMMIT8=<8hex> CT_API_KEY=... node src/bot.mjs --once
+//   Live daemon:             RACE_COMMIT8=<8hex> CT_API_KEY=... node src/bot.mjs
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { fetchJsonWithTimeout, fetchMarketSnapshots, MAX_ACTIVE_PERPS, PERP_SYMBOL_RE } from './hyperliquid-feeds.mjs';
+import { scorePerpSnapshot } from './signals.mjs';
+import {
+  createInitialState,
+  isProtectedBindOrder,
+  isValidRaceCommit8,
+  planRebalanceOrders,
+  updateDailySplitState,
+} from './risk.mjs';
+
+const DEFAULT_API_URL = 'https://api.predicted.gg';
+const DEFAULT_POLL_SEC = 60;
+const DRY_RUN_PLACEHOLDER_COMMIT8 = '00000000';
+
+export function loadBotState(stateFile, equity, nowMs = Date.now()) {
+  if (!stateFile || !existsSync(stateFile)) {
+    return createInitialState(equity, nowMs);
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, 'utf8'));
+    if (typeof parsed !== 'object' || parsed === null) {
+      return createInitialState(equity, nowMs);
+    }
+    return {
+      ...createInitialState(equity, nowMs),
+      ...parsed,
+      seq: Math.max(Number(parsed.seq ?? 0), Math.floor(nowMs / 1000)),
+    };
+  } catch (err) {
+    console.warn(`[${new Date(nowMs).toISOString()}] state load fallback: ${err.message}`);
+    return createInitialState(equity, nowMs);
+  }
+}
+
+export function saveBotState(stateFile, state) {
+  if (!stateFile) return;
+  const dir = dirname(stateFile);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${stateFile}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, stateFile);
+}
+
+function apiUrl(baseUrl, path) {
+  return `${baseUrl.replace(/\/+$/, '')}${path}`;
+}
+
+export async function fetchAccountAndPositions(baseUrl, apiKey) {
+  const headers = { authorization: `Bearer ${apiKey}` };
+  const [account, posList] = await Promise.all([
+    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/account'), { headers }, 20_000),
+    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/positions'), { headers }, 20_000),
+  ]);
+  const equity = Number(account.equity ?? 0);
+  if (!(equity > 0) || !Number.isFinite(equity)) {
+    throw new Error(`Invalid account equity: ${String(account.equity)}`);
+  }
+  const positionsBySymbol = new Map();
+  for (const item of posList.items ?? []) {
+    const symbol = String(item.symbol ?? '');
+    if (!PERP_SYMBOL_RE.test(symbol)) continue;
+    const rawQtyStr = String(item.qty ?? '0').trim();
+    const qty = Number(rawQtyStr);
+    if (!(Math.abs(qty) > 0)) continue;
+    positionsBySymbol.set(symbol, {
+      symbol,
+      qty,
+      absQtyText: rawQtyStr.replace(/^-/, ''),
+      avgCost: Number(item.avg_cost ?? 0),
+      markPrice: Number(item.mark_price ?? 0),
+      unrealizedPnl: Number(item.unrealized_pnl ?? 0),
+      unsettledAccrual: Number(item.unsettled_accrual ?? 0),
+    });
+  }
+  return { account, equity, positionsBySymbol };
+}
+
+export function parseArgs(argv) {
+  const flags = {
+    dryRun: argv.includes('--dry-run'),
+    once: argv.includes('--once') || process.env.ONCE === '1',
+  };
+  return flags;
+}
+
+export function resolveApiKey(dryRun) {
+  const fromEnv = process.env.CT_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+  if (dryRun) {
+    const vaultPath = process.env.PREDICTED_VAULT_FILE?.trim();
+    if (vaultPath && existsSync(vaultPath)) {
+      const parsed = JSON.parse(readFileSync(vaultPath, 'utf8'));
+      if (parsed?.api_key) return String(parsed.api_key).trim();
+    }
+  }
+  throw new Error('Missing CT_API_KEY environment variable');
+}
+
+export async function runCycle(cfg, runtimeState) {
+  const nowMs = Date.now();
+  const { account, equity, positionsBySymbol } = await fetchAccountAndPositions(cfg.baseUrl, cfg.apiKey);
+  const buyingPower = Number(account.buying_power ?? equity);
+  const split = updateDailySplitState(runtimeState, equity, nowMs);
+  let state = split.state;
+
+  const snapshots = await fetchMarketSnapshots(cfg.baseUrl, cfg.apiKey, cfg.symbolFilter, cfg.maxPerps);
+  const signals = snapshots.map((snap) => {
+    const pos = positionsBySymbol.get(snap.symbol);
+    const currentSide = pos ? Math.sign(pos.qty) : 0;
+    return scorePerpSnapshot(snap, currentSide);
+  });
+
+  const plan = planRebalanceOrders({
+    snapshots,
+    signals,
+    positionsBySymbol,
+    equity,
+    state,
+    commit8: cfg.commit8,
+    nowMs,
+  });
+
+  state = {
+    ...state,
+    seq: plan.seq,
+    cooldowns: plan.cooldowns,
+    entryPrices: plan.entryPrices,
+  };
+
+  let grossOpenUsd = 0;
+  for (const pos of positionsBySymbol.values()) {
+    grossOpenUsd += Math.abs(pos.qty * (pos.markPrice || pos.avgCost || 0));
+  }
+
+  const floorText = split.lockedFloorPct === null ? 'none' : `${(split.lockedFloorPct * 100).toFixed(2)}%`;
+  console.log(
+    `[${new Date(nowMs).toISOString()}] equity=$${equity.toFixed(2)} dayRet=${(split.dayReturnPct * 100).toFixed(3)}% ` +
+    `peak=${(split.peakReturnPct * 100).toFixed(3)}% lockFloor=${floorText} halted=${split.halted} ` +
+    `openPerps=${positionsBySymbol.size} grossLev=${(grossOpenUsd / equity).toFixed(3)}x ` +
+    `signals=${signals.length} plannedOrders=${plan.orders.length}${cfg.dryRun ? ' [DRY-RUN]' : ''}`,
+  );
+
+  for (const sig of signals) {
+    console.log(
+      `  sig ${sig.symbol.padEnd(22)} px=${sig.markPx.toFixed(4)} fund=${(sig.funding * 100).toFixed(4)}%/h ` +
+      `basis=${(sig.basisBps ?? 0).toFixed(1)}bp vol=${(sig.realizedVol * 100).toFixed(2)}% rsi=${sig.rsi.toFixed(1)} ` +
+      `score=${sig.score.toFixed(3)} side=${sig.desiredSide > 0 ? 'LONG' : sig.desiredSide < 0 ? 'SHORT' : 'FLAT'} (${sig.reason})`,
+    );
+  }
+
+  const results = [];
+  let remainingBp = Number.isFinite(buyingPower) && buyingPower > 0 ? buyingPower : equity;
+  for (const entry of plan.orders) {
+    const req = entry.request;
+    if (isProtectedBindOrder(req)) {
+      console.warn(`  BLOCKED protected bind/non-perp order: ${req.symbol} ${req.client_order_id}`);
+      continue;
+    }
+    if (entry.priority === 'open' && remainingBp < entry.estNotionalUsd * 1.1) {
+      console.warn(`  SKIPPED open order (low buying power $${remainingBp.toFixed(0)}): ${req.symbol}`);
+      continue;
+    }
+    if (cfg.dryRun) {
+      console.log(`  [DRY-RUN] would ${req.side} ${req.qty} ${req.symbol} (~$${entry.estNotionalUsd.toFixed(2)}) tag=${req.client_order_id} (${entry.reason})`);
+      if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
+      results.push({ dryRun: true, ...entry });
+      continue;
+    }
+    try {
+      const accepted = await fetchJsonWithTimeout(apiUrl(cfg.baseUrl, '/v1/orders'), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify(req),
+      }, 25_000);
+      const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
+      const status = accepted.order?.status ?? 'accepted';
+      if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
+      console.log(`  sent ${req.side} ${req.qty} ${req.symbol} id=${req.client_order_id} order=${orderId} status=${status} (${entry.reason})`);
+      results.push({ accepted: true, orderId, status, ...entry });
+    } catch (err) {
+      console.error(`  order refused ${req.symbol} id=${req.client_order_id}: ${err.message}`);
+      results.push({ accepted: false, error: err.message, ...entry });
+    }
+  }
+
+  if (!cfg.dryRun && cfg.stateFile) {
+    saveBotState(cfg.stateFile, state);
+  }
+  return { state, split, signals, plan, results };
+}
+
+async function main() {
+  const { dryRun, once } = parseArgs(process.argv.slice(2));
+  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || DEFAULT_API_URL;
+  const apiKey = resolveApiKey(dryRun);
+  const rawCommit8 = process.env.RACE_COMMIT8?.trim().toLowerCase() ?? '';
+  if (!dryRun && !isValidRaceCommit8(rawCommit8)) {
+    throw new Error('RACE_COMMIT8 must be exactly 8 lowercase hex characters before live trading');
+  }
+  const commit8 = dryRun ? (isValidRaceCommit8(rawCommit8) ? rawCommit8 : DRY_RUN_PLACEHOLDER_COMMIT8) : rawCommit8;
+  const pollSec = Math.max(15, Number(process.env.POLL_INTERVAL_SEC) || DEFAULT_POLL_SEC);
+  const maxPerps = Math.max(1, Math.min(12, Number(process.env.MAX_ACTIVE_PERPS) || MAX_ACTIVE_PERPS));
+  const symbolRaw = process.env.TRADE_SYMBOLS?.trim() ?? '';
+  const symbolFilter = symbolRaw
+    ? new Set(symbolRaw.split(',').map((s) => s.trim()).filter((s) => PERP_SYMBOL_RE.test(s)))
+    : null;
+  const stateFile = process.env.BOT_STATE_FILE?.trim() || '';
+
+  const initEquity = 100_000;
+  let state = dryRun ? createInitialState(initEquity) : loadBotState(stateFile, initEquity);
+  const cfg = { baseUrl, apiKey, commit8, dryRun, pollSec, maxPerps, symbolFilter, stateFile };
+
+  console.log(
+    `Starting Aegis Perp Basis daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
+    `pollSec=${pollSec}, maxPerps=${maxPerps}, once=${once || dryRun})`,
+  );
+
+  let backoffSec = 0;
+  while (true) {
+    try {
+      const outcome = await runCycle(cfg, state);
+      state = outcome.state;
+      backoffSec = 0;
+    } catch (err) {
+      backoffSec = Math.min(180, backoffSec === 0 ? 10 : backoffSec * 2);
+      console.error(`[${new Date().toISOString()}] cycle error: ${err.message} (retry in ${backoffSec}s)`);
+    }
+    if (dryRun || once) break;
+    const waitSec = backoffSec > 0 ? backoffSec : pollSec;
+    await new Promise((r) => setTimeout(r, waitSec * 1000));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}

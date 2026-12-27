@@ -1,0 +1,193 @@
+// Multi-horizon Hyperliquid market-data and predicted.gg perp instrument discovery.
+// Strictly zero external dependencies (Node 22+ stdlib fetch).
+
+export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
+export const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
+export const MAX_SPREAD_BPS = 10;
+export const DEFAULT_CANDLE_COUNT = 48;
+export const MAX_ACTIVE_PERPS = 10;
+
+export function extractPerpBase(symbol) {
+  if (typeof symbol !== 'string') return null;
+  const match = PERP_SYMBOL_RE.exec(symbol.trim());
+  return match ? match[1] : null;
+}
+
+export function isTradableHyperliquidPerp(inst) {
+  if (!inst || typeof inst !== 'object') return false;
+  if (inst.asset_class !== 'crypto') return false;
+  if (inst.instrument_type !== 'perp') return false;
+  if (inst.status !== 'active' || inst.tradable !== true || inst.close_only === true) return false;
+  return extractPerpBase(inst.symbol) !== null;
+}
+
+export function countStepDecimals(stepText) {
+  const s = String(stepText ?? '').trim();
+  const dot = s.indexOf('.');
+  if (dot < 0) return 0;
+  return s.slice(dot + 1).replace(/0+$/, '').length;
+}
+
+export function normalizeInstrument(inst) {
+  const base = extractPerpBase(inst.symbol);
+  const qtyIncrement = Number(inst.qty_increment ?? 0);
+  const minQty = Number(inst.min_qty ?? 0);
+  const priceIncrement = Number(inst.price_increment ?? 0);
+  if (!base || !(qtyIncrement > 0) || !(minQty > 0)) return null;
+  return {
+    symbol: inst.symbol,
+    base,
+    qtyIncrement,
+    qtyDecimals: countStepDecimals(inst.qty_increment),
+    minQty,
+    priceIncrement: priceIncrement > 0 ? priceIncrement : null,
+    multiplier: Number(inst.multiplier ?? 1) || 1,
+    shortable: inst.shortable !== false,
+  };
+}
+
+export async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 15_000) {
+  const res = await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      ...(init.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${new URL(url).pathname}: ${text.slice(0, 240)}`);
+  }
+  return JSON.parse(text);
+}
+
+export async function discoverActivePerps(baseUrl, apiKey, symbolFilter = null) {
+  const instruments = [];
+  let cursor = '';
+  for (let pageIdx = 0; pageIdx < 10; pageIdx += 1) {
+    const query = new URLSearchParams({
+      asset_class: 'crypto',
+      instrument_type: 'perp',
+      limit: '200',
+    });
+    if (cursor) query.set('cursor', cursor);
+    const url = `${baseUrl.replace(/\/+$/, '')}/v1/instruments?${query.toString()}`;
+    const page = await fetchJsonWithTimeout(url, {
+      headers: { authorization: `Bearer ${apiKey}` },
+    }, 20_000);
+    for (const item of page.items ?? []) {
+      if (!isTradableHyperliquidPerp(item)) continue;
+      if (symbolFilter && symbolFilter.size > 0 && !symbolFilter.has(item.symbol)) continue;
+      const norm = normalizeInstrument(item);
+      if (norm) instruments.push(norm);
+    }
+    if (!page.next_cursor) break;
+    cursor = String(page.next_cursor);
+  }
+  return instruments;
+}
+
+export function computeSpreadBps(impactPxs, midPx) {
+  if (!Array.isArray(impactPxs) || impactPxs.length < 2) return null;
+  const bid = Number(impactPxs[0]);
+  const ask = Number(impactPxs[1]);
+  const ref = midPx > 0 ? midPx : (bid + ask) / 2;
+  if (!(bid > 0) || !(ask >= bid) || !(ref > 0)) return null;
+  return ((ask - bid) / ref) * 10_000;
+}
+
+export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIVE_PERPS) {
+  if (!Array.isArray(payload) || payload.length < 2) {
+    throw new Error('Unexpected Hyperliquid metaAndAssetCtxs payload');
+  }
+  const universe = payload[0]?.universe ?? [];
+  const ctxs = payload[1] ?? [];
+  const byBase = new Map(instruments.map((inst) => [inst.base, inst]));
+  const snapshots = [];
+
+  for (let i = 0; i < Math.min(universe.length, ctxs.length); i += 1) {
+    const base = String(universe[i]?.name ?? '');
+    const inst = byBase.get(base);
+    if (!inst) continue;
+    const ctx = ctxs[i] ?? {};
+    const markPx = Number(ctx.markPx);
+    const oraclePx = Number(ctx.oraclePx ?? markPx);
+    const midPx = Number(ctx.midPx ?? markPx);
+    const funding = Number(ctx.funding ?? 0);
+    const openInterest = Number(ctx.openInterest ?? 0);
+    const dayNtlVlm = Number(ctx.dayNtlVlm ?? 0);
+    if (!(markPx > 0) || !Number.isFinite(funding)) continue;
+    const spreadBps = computeSpreadBps(ctx.impactPxs, midPx);
+    const spreadOk = spreadBps === null || spreadBps <= MAX_SPREAD_BPS;
+    const basisBps = oraclePx > 0 ? ((markPx - oraclePx) / oraclePx) * 10_000 : 0;
+
+    snapshots.push({
+      ...inst,
+      markPx,
+      oraclePx,
+      midPx,
+      funding,
+      openInterest,
+      dayNtlVlm,
+      spreadBps,
+      spreadOk,
+      basisBps,
+      maxLeverage: Number(universe[i]?.maxLeverage ?? 5) || 5,
+    });
+  }
+
+  snapshots.sort((a, b) => b.dayNtlVlm - a.dayNtlVlm);
+  return snapshots.slice(0, maxPerps);
+}
+
+export async function fetchHyperliquidMarketCtxs(instruments, maxPerps = MAX_ACTIVE_PERPS) {
+  const payload = await fetchJsonWithTimeout(HYPERLIQUID_INFO_URL, {
+    method: 'POST',
+    body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+  }, 15_000);
+  return parseMetaAndAssetCtxs(payload, instruments, maxPerps);
+}
+
+export async function fetchCandles15m(base, count = DEFAULT_CANDLE_COUNT, nowMs = Date.now()) {
+  const startTime = nowMs - count * 15 * 60 * 1000;
+  const rows = await fetchJsonWithTimeout(HYPERLIQUID_INFO_URL, {
+    method: 'POST',
+    body: JSON.stringify({
+      type: 'candleSnapshot',
+      req: { coin: base, interval: '15m', startTime, endTime: nowMs },
+    }),
+  }, 15_000);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((r) => ({
+      t: Number(r.t),
+      o: Number(r.o),
+      h: Number(r.h),
+      l: Number(r.l),
+      c: Number(r.c),
+      v: Number(r.v),
+    }))
+    .filter((r) => Number.isFinite(r.t) && r.c > 0 && r.h > 0 && r.l > 0)
+    .sort((a, b) => a.t - b.t)
+    .slice(-count);
+}
+
+export async function fetchMarketSnapshots(baseUrl, apiKey, symbolFilter = null, maxPerps = MAX_ACTIVE_PERPS) {
+  const instruments = await discoverActivePerps(baseUrl, apiKey, symbolFilter);
+  if (instruments.length === 0) return [];
+  const ctxs = await fetchHyperliquidMarketCtxs(instruments, maxPerps);
+  const candleResults = await Promise.allSettled(
+    ctxs.map((snap) => fetchCandles15m(snap.base, DEFAULT_CANDLE_COUNT)),
+  );
+  return ctxs.map((snap, idx) => {
+    const res = candleResults[idx];
+    const candles = res.status === 'fulfilled' ? res.value : [];
+    return {
+      ...snap,
+      candles,
+      candleError: res.status === 'rejected' ? res.reason?.message ?? 'candle fetch failed' : null,
+    };
+  });
+}
