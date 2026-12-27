@@ -4,23 +4,31 @@
 import { PERP_SYMBOL_RE } from './hyperliquid-feeds.mjs';
 
 export const RISK_DEFAULTS = {
-  maxGrossLeverage: 1.35, // vs 5x exchange cap => zero-liquidation safety buffer
-  maxSinglePerpFrac: 0.22, // max 22% equity per perp
-  maxOrderFrac: 0.12, // max 12% equity per order (well below 25% cap)
-  minRebalanceFrac: 0.025, // skip tiny churn below 2.5% equity
+  maxGrossLeverage: 0.75, // v2 MPPM(10) low-variance cap: <= 0.75x gross notional
+  maxNetDeltaFrac: 0.35, // beta cap: |longNotional - shortNotional| <= 0.35 * equity
+  maxSinglePerpFrac: 0.16, // max 16% equity per perp
+  maxOrderFrac: 0.10, // max 10% equity per single order (safely below 25% cap)
+  maxConcurrentPositions: 3, // max 3 open perps at once
+  minRebalanceFrac: 0.022, // 2.2% rebalance deadband on full positions
   minOrderUsd: 50,
-  targetBarVol: 0.0030, // 30 bps per 15m bar reference volatility for vol-parity sizing
-  perPositionStopPct: 0.025, // -2.5% adverse mark move closes single perp
-  breakevenArmPct: 0.014, // once unrealized >= +1.4%, arm profit-protect stop
-  breakevenLockPct: 0.0025, // lock +0.25% gain on armed winners
+  targetBarVol: 0.0028, // 28 bps per 15m bar reference volatility
+  perPositionStopPct: 0.015, // -1.5% adverse mark move closes single perp (<= 0.24% equity impact)
+  breakevenArmPct: 0.0065, // once unrealized >= +0.65%, arm profit-protect stop
+  breakevenLockPct: 0.0018, // lock +0.18% gain on armed winners
+  flipCooldownMs: 20 * 60 * 1000, // 20m per-symbol flip/whipsaw cooldown
   stopCooldownMs: 30 * 60 * 1000, // 30m cooldown after per-position stop
-  dailyStopLossPct: -0.0075, // -0.75% UTC daily split hard stop
+  dailyStopLossPct: -0.0035, // -0.35% UTC daily split hard stop
   profitLockTiers: [
-    { peakPct: 0.042, lockPct: 0.031 },
-    { peakPct: 0.028, lockPct: 0.0195 },
-    { peakPct: 0.0165, lockPct: 0.0105 },
-    { peakPct: 0.0085, lockPct: 0.0045 },
+    { peakPct: 0.0135, lockPct: 0.0098 },
+    { peakPct: 0.0075, lockPct: 0.0050 },
+    { peakPct: 0.0040, lockPct: 0.0024 },
+    { peakPct: 0.0018, lockPct: 0.0008 },
   ],
+  paceTargetFills: 12, // ensure gates.window_fills >= 10 comfortably with low variance
+  paceSliceUsd: 2200, // compact $1,500-$3,000 calibrated slice
+  paceMinUsd: 1500,
+  paceMaxUsd: 3000,
+  paceCooldownMs: 12 * 60 * 1000, // stagger pace slices across time
 };
 
 export function utcDayKey(nowMs = Date.now()) {
@@ -52,8 +60,11 @@ export function createInitialState(equity, nowMs = Date.now()) {
     dayLockedFloorPct: null,
     dayHalted: false,
     dayHaltReason: null,
+    raceFillsEstimate: 0,
     cooldowns: {}, // { symbol: unlockTimestampMs }
-    entryPrices: {}, // { symbol: { side, avgCost, openedAtMs } }
+    flipLocks: {}, // { symbol: { closedSide, untilMs } }
+    paceLastAt: {}, // { symbol: lastPaceOrderMs }
+    entryPrices: {}, // { symbol: { side, avgCost, peakPnlPct, openedAtMs } }
   };
 }
 
@@ -63,6 +74,8 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
   const next = {
     ...state,
     cooldowns: { ...(state.cooldowns ?? {}) },
+    flipLocks: { ...(state.flipLocks ?? {}) },
+    paceLastAt: { ...(state.paceLastAt ?? {}) },
     entryPrices: { ...(state.entryPrices ?? {}) },
   };
 
@@ -127,36 +140,141 @@ export function formatQty(qty, qtyDecimals) {
   return Number(qty).toFixed(Math.max(0, qtyDecimals));
 }
 
-export function computeTargetAllocations(signals, equity, state, nowMs = Date.now(), cfg = RISK_DEFAULTS) {
+export function enforceGrossAndNetCaps(notionalMap, equity, cfg = RISK_DEFAULTS) {
+  const out = new Map(notionalMap);
+  let longUsd = 0;
+  let shortUsd = 0;
+  for (const val of out.values()) {
+    if (val > 0) longUsd += val;
+    else if (val < 0) shortUsd += Math.abs(val);
+  }
+
+  // 1. Enforce net directional delta cap |longUsd - shortUsd| <= maxNetDeltaFrac * equity.
+  const maxDeltaUsd = equity * cfg.maxNetDeltaFrac;
+  const netUsd = longUsd - shortUsd;
+  if (Math.abs(netUsd) > maxDeltaUsd + 1e-6) {
+    if (netUsd > 0 && longUsd > 0) {
+      const targetLongUsd = shortUsd + maxDeltaUsd;
+      const scale = Math.max(0, targetLongUsd / longUsd);
+      for (const [sym, val] of out.entries()) {
+        if (val > 0) out.set(sym, val * scale);
+      }
+    } else if (netUsd < 0 && shortUsd > 0) {
+      const targetShortUsd = longUsd + maxDeltaUsd;
+      const scale = Math.max(0, targetShortUsd / shortUsd);
+      for (const [sym, val] of out.entries()) {
+        if (val < 0) out.set(sym, val * scale);
+      }
+    }
+  }
+
+  // 2. Enforce gross notional cap (longUsd + shortUsd) <= maxGrossLeverage * equity.
+  let grossUsd = 0;
+  for (const val of out.values()) grossUsd += Math.abs(val);
+  const maxGrossUsd = equity * cfg.maxGrossLeverage;
+  if (grossUsd > maxGrossUsd + 1e-6) {
+    const scale = maxGrossUsd / grossUsd;
+    for (const [sym, val] of out.entries()) {
+      out.set(sym, val * scale);
+    }
+  }
+  return out;
+}
+
+export function computeTargetAllocations(signals, equity, state, nowMs = Date.now(), positionsBySymbol = new Map(), cfg = RISK_DEFAULTS) {
   const targets = new Map();
+  for (const sig of signals) targets.set(sig.symbol, 0);
   if (state.dayHalted || !(equity > 0)) {
-    for (const sig of signals) targets.set(sig.symbol, 0);
     return targets;
   }
 
-  const rawWeights = [];
-  let sumAbs = 0;
+  // Partition candidates into: (a) continuing existing positions, (b) fresh conviction entries, (c) low-variance pace slices.
+  const heldContinuing = [];
+  const freshConviction = [];
+  const paceCandidates = [];
 
   for (const sig of signals) {
-    const cooldownUntil = Number(state.cooldowns?.[sig.symbol] ?? 0);
-    if (sig.desiredSide === 0 || nowMs < cooldownUntil) {
-      targets.set(sig.symbol, 0);
+    const pos = positionsBySymbol.get(sig.symbol);
+    const currentQty = Number(pos?.qty ?? 0);
+    const currentSide = Math.sign(currentQty);
+    const markPx = Number(sig.markPx || pos?.markPrice || 0);
+    const currentNotional = currentQty * markPx;
+
+    // Transient missing-candles / wide-spread hold guard: preserve exact existing notional.
+    if (sig.holdExisting && currentSide !== 0) {
+      heldContinuing.push({ sig, desiredUsd: currentNotional, lockedHold: true });
       continue;
     }
-    const volScale = Math.min(1.35, Math.max(0.35, cfg.targetBarVol / Math.max(sig.realizedVol, 0.001)));
-    const convictionScale = Math.min(1, Math.max(0.45, Math.abs(sig.score)));
-    const absFrac = Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale);
-    const signedFrac = sig.desiredSide * absFrac;
-    rawWeights.push({ symbol: sig.symbol, signedFrac });
-    sumAbs += Math.abs(signedFrac);
+
+    const cooldownUntil = Number(state.cooldowns?.[sig.symbol] ?? 0);
+    if (nowMs < cooldownUntil) continue;
+
+    // Enforce 20-minute flip lock so a closed LONG cannot immediately whipsaw into SHORT (or vice versa).
+    const flipLock = state.flipLocks?.[sig.symbol];
+    const desiredSide = sig.desiredSide;
+    if (desiredSide !== 0 && flipLock && nowMs < Number(flipLock.untilMs ?? 0) && desiredSide !== flipLock.closedSide) {
+      continue;
+    }
+    // Also prevent in-position single-tick side flip within 20 minutes of opening (flatten instead).
+    const openedAtMs = Number(state.entryPrices?.[sig.symbol]?.openedAtMs ?? 0);
+    if (currentSide !== 0 && desiredSide !== 0 && desiredSide !== currentSide && openedAtMs > 0 && nowMs - openedAtMs < cfg.flipCooldownMs) {
+      continue;
+    }
+
+    if (desiredSide !== 0) {
+      const volScale = Math.min(1.25, Math.max(0.40, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
+      const convictionScale = Math.min(1, Math.max(0.55, Math.abs(sig.score)));
+      const absFrac = Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale);
+      const desiredUsd = desiredSide * absFrac * equity;
+      if (currentSide === desiredSide) {
+        heldContinuing.push({ sig, desiredUsd, lockedHold: false });
+      } else {
+        freshConviction.push({ sig, desiredUsd });
+      }
+      continue;
+    }
+
+    // Pace helper: when cumulative fills < paceTargetFills (12), allow compact $1,500-$3,000 slice on tight-spread majors.
+    const fillsSoFar = Number(state.raceFillsEstimate ?? 0);
+    const lastPaceAt = Number(state.paceLastAt?.[sig.symbol] ?? 0);
+    if (fillsSoFar < cfg.paceTargetFills && sig.paceEligible && (currentSide !== 0 || nowMs - lastPaceAt >= cfg.paceCooldownMs)) {
+      const paceSide = Math.sign(sig.score);
+      if (paceSide !== 0 && !(flipLock && nowMs < Number(flipLock.untilMs ?? 0) && paceSide !== flipLock.closedSide)) {
+        const sliceUsd = Math.min(cfg.paceMaxUsd, Math.max(cfg.paceMinUsd, Math.min(cfg.paceSliceUsd, equity * 0.025)));
+        paceCandidates.push({ sig, desiredUsd: paceSide * sliceUsd, isPace: true });
+      }
+    }
   }
 
-  // Enforce strict zero-liquidation gross notional cap.
-  const grossScale = sumAbs > cfg.maxGrossLeverage ? cfg.maxGrossLeverage / sumAbs : 1;
-  for (const row of rawWeights) {
-    targets.set(row.symbol, row.signedFrac * grossScale * equity);
+  // Select up to maxConcurrentPositions (3): keep held positions first, then prefer opposite-side hedges & highest |score|.
+  heldContinuing.sort((a, b) => Math.abs(b.sig.score) - Math.abs(a.sig.score));
+  const selected = heldContinuing.slice(0, cfg.maxConcurrentPositions);
+  let runningNet = selected.reduce((acc, x) => acc + x.desiredUsd, 0);
+
+  freshConviction.sort((a, b) => {
+    const aHedges = runningNet !== 0 && Math.sign(a.desiredUsd) !== Math.sign(runningNet) ? 0.18 : 0;
+    const bHedges = runningNet !== 0 && Math.sign(b.desiredUsd) !== Math.sign(runningNet) ? 0.18 : 0;
+    return (Math.abs(b.sig.score) + bHedges) - (Math.abs(a.sig.score) + aHedges);
+  });
+
+  for (const cand of freshConviction) {
+    if (selected.length >= cfg.maxConcurrentPositions) break;
+    selected.push(cand);
+    runningNet += cand.desiredUsd;
   }
-  return targets;
+
+  if (selected.length < cfg.maxConcurrentPositions && paceCandidates.length > 0) {
+    paceCandidates.sort((a, b) => Math.abs(b.sig.score) - Math.abs(a.sig.score));
+    for (const cand of paceCandidates) {
+      if (selected.length >= cfg.maxConcurrentPositions) break;
+      selected.push(cand);
+    }
+  }
+
+  for (const item of selected) {
+    targets.set(item.sig.symbol, item.desiredUsd);
+  }
+  return enforceGrossAndNetCaps(targets, equity, cfg);
 }
 
 /** Check per-position hard stop-loss and armed breakeven profit lock for long or short perp. */
@@ -197,15 +315,21 @@ export function planRebalanceOrders({
   cfg = RISK_DEFAULTS,
 }) {
   const bySymbol = new Map(snapshots.map((s) => [s.symbol, s]));
+  const sigBySymbol = new Map(signals.map((s) => [s.symbol, s]));
   const nextCooldowns = { ...(state.cooldowns ?? {}) };
+  const nextFlipLocks = { ...(state.flipLocks ?? {}) };
+  const nextPaceLastAt = { ...(state.paceLastAt ?? {}) };
   const nextEntryPrices = {};
   const closeOrders = [];
   const openOrders = [];
   const stoppedSymbols = new Map();
 
-  // 1. Prune expired cooldowns and evaluate per-position hard stops & trailing breakeven locks.
+  // 1. Prune expired cooldowns & flipLocks, and evaluate per-position hard stops & trailing breakeven locks.
   for (const [sym, until] of Object.entries(nextCooldowns)) {
     if (!(Number(until) > nowMs)) delete nextCooldowns[sym];
+  }
+  for (const [sym, lock] of Object.entries(nextFlipLocks)) {
+    if (!(Number(lock?.untilMs ?? 0) > nowMs)) delete nextFlipLocks[sym];
   }
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!PERP_SYMBOL_RE.test(symbol)) continue;
@@ -218,6 +342,7 @@ export function planRebalanceOrders({
     if (pos.qty !== 0 && evalStop.stopped) {
       stoppedSymbols.set(symbol, evalStop.reason);
       nextCooldowns[symbol] = nowMs + cfg.stopCooldownMs;
+      nextFlipLocks[symbol] = { closedSide: side, untilMs: nowMs + cfg.stopCooldownMs };
     } else if (pos.qty !== 0) {
       nextEntryPrices[symbol] = {
         side,
@@ -228,8 +353,11 @@ export function planRebalanceOrders({
     }
   }
 
-  const effectiveSignals = signals.map((sig) => (stoppedSymbols.has(sig.symbol) ? { ...sig, desiredSide: 0 } : sig));
-  const targets = computeTargetAllocations(effectiveSignals, equity, state, nowMs, cfg);
+  const effectiveSignals = signals.map((sig) => (stoppedSymbols.has(sig.symbol)
+    ? { ...sig, desiredSide: 0, holdExisting: false, paceEligible: false }
+    : sig));
+  const tempState = { ...state, cooldowns: nextCooldowns, flipLocks: nextFlipLocks };
+  const targets = computeTargetAllocations(effectiveSignals, equity, tempState, nowMs, positionsBySymbol, cfg);
 
   // Also flatten any open perp missing from active snapshot list when halted or stopped.
   const allSymbols = new Set([...bySymbol.keys(), ...positionsBySymbol.keys()]);
@@ -243,16 +371,30 @@ export function planRebalanceOrders({
     const markPx = snap?.markPx ?? pos.markPrice ?? 0;
     if (!(markPx > 0)) continue;
 
+    const sig = sigBySymbol.get(symbol);
     const currentQty = Number(pos.qty ?? 0);
     const currentNotional = currentQty * markPx;
+    // If HOLD_EXISTING (missing candles) and not halted/stopped, do zero rebalance churn.
+    if (!state.dayHalted && !stoppedSymbols.has(symbol) && sig?.holdExisting && currentQty !== 0) {
+      continue;
+    }
+
     const targetNotional = state.dayHalted || stoppedSymbols.has(symbol)
       ? 0
       : (targets.has(symbol) ? targets.get(symbol) : currentNotional);
     const deltaNotional = targetNotional - currentNotional;
 
+    const isPaceSlice = !state.dayHalted
+      && Number(state.raceFillsEstimate ?? 0) < cfg.paceTargetFills
+      && Math.abs(targetNotional) >= cfg.paceMinUsd * 0.85
+      && Math.abs(targetNotional) <= cfg.paceMaxUsd * 1.05;
+    const rebalanceFloorUsd = isPaceSlice
+      ? cfg.paceMinUsd * 0.8
+      : Math.max(cfg.minOrderUsd, equity * cfg.minRebalanceFrac);
+
     const isFullExit = Math.abs(targetNotional) < 1e-6 && Math.abs(currentQty) > 0;
     const isFlip = currentQty !== 0 && targetNotional !== 0 && Math.sign(currentQty) !== Math.sign(targetNotional);
-    if (!isFullExit && !isFlip && Math.abs(deltaNotional) < Math.max(cfg.minOrderUsd, equity * cfg.minRebalanceFrac)) {
+    if (!isFullExit && !isFlip && Math.abs(deltaNotional) < rebalanceFloorUsd) {
       continue;
     }
 
@@ -263,6 +405,8 @@ export function planRebalanceOrders({
     if (isFullExit || isFlip) {
       const closeSide = currentQty > 0 ? 'sell' : 'buy';
       const closeQty = Math.abs(currentQty);
+      nextFlipLocks[symbol] = { closedSide: Math.sign(currentQty), untilMs: nowMs + cfg.flipCooldownMs };
+      delete nextEntryPrices[symbol];
       if (closeQty >= minQty * 0.5) {
         seq += 1;
         closeOrders.push({
@@ -304,17 +448,23 @@ export function planRebalanceOrders({
       continue;
     }
 
-    // Same-side scale up or partial trim.
+    // Same-side scale up or partial trim. If <12 fills so far, slice additions cleanly to build window_fills safely.
     const reducing = Math.abs(targetNotional) < Math.abs(currentNotional);
+    const sliceCapUsd = !reducing && Number(state.raceFillsEstimate ?? 0) < cfg.paceTargetFills && sig?.paceEligible
+      ? Math.min(maxOrderUsd, cfg.paceMaxUsd)
+      : maxOrderUsd;
     const cappedDeltaUsd = reducing
       ? Math.abs(deltaNotional)
-      : Math.min(Math.abs(deltaNotional), maxOrderUsd);
+      : Math.min(Math.abs(deltaNotional), sliceCapUsd);
     const qty = floorToIncrement(cappedDeltaUsd / markPx, inc, dec);
     if (qty < minQty || qty * markPx < cfg.minOrderUsd) continue;
     seq += 1;
+    if (!reducing && isPaceSlice) {
+      nextPaceLastAt[symbol] = nowMs;
+    }
     const orderEntry = {
       priority: reducing ? 'close' : 'open',
-      reason: reducing ? 'risk_trim' : 'signal_scale_in',
+      reason: reducing ? 'risk_trim' : (isPaceSlice ? 'pace_calibrated_slice' : 'signal_scale_in'),
       request: {
         client_order_id: `mf1.${commit8}.${seq}`,
         symbol,
@@ -331,19 +481,38 @@ export function planRebalanceOrders({
   }
 
   let projectedGrossUsd = 0;
+  let projectedNetUsd = 0;
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!PERP_SYMBOL_RE.test(symbol)) continue;
     const snap = bySymbol.get(symbol);
-    projectedGrossUsd += Math.abs(Number(pos.qty ?? 0) * (snap?.markPx ?? pos.markPrice ?? 0));
+    const signedUsd = Number(pos.qty ?? 0) * (snap?.markPx ?? pos.markPrice ?? 0);
+    projectedGrossUsd += Math.abs(signedUsd);
+    projectedNetUsd += signedUsd;
   }
   for (const entry of closeOrders) {
     projectedGrossUsd = Math.max(0, projectedGrossUsd - entry.estNotionalUsd);
+    const signedDelta = entry.request.side === 'buy' ? entry.estNotionalUsd : -entry.estNotionalUsd;
+    projectedNetUsd += signedDelta;
   }
+
+  // Execute delta-reducing (hedging) opens before delta-extending opens, enforcing both gross & net caps sequentially.
+  openOrders.sort((a, b) => {
+    const aSign = a.request.side === 'buy' ? 1 : -1;
+    const bSign = b.request.side === 'buy' ? 1 : -1;
+    const aHedges = projectedNetUsd !== 0 && aSign !== Math.sign(projectedNetUsd) ? 1 : 0;
+    const bHedges = projectedNetUsd !== 0 && bSign !== Math.sign(projectedNetUsd) ? 1 : 0;
+    return bHedges - aHedges;
+  });
+
   const grossCapUsd = equity * cfg.maxGrossLeverage;
+  const netCapUsd = equity * cfg.maxNetDeltaFrac;
   const boundedOpenOrders = [];
   for (const entry of openOrders) {
+    const signedOrderUsd = entry.request.side === 'buy' ? entry.estNotionalUsd : -entry.estNotionalUsd;
     if (projectedGrossUsd + entry.estNotionalUsd > grossCapUsd + 1e-6) continue;
+    if (Math.abs(projectedNetUsd + signedOrderUsd) > netCapUsd + 1e-6) continue;
     projectedGrossUsd += entry.estNotionalUsd;
+    projectedNetUsd += signedOrderUsd;
     boundedOpenOrders.push(entry);
   }
 
@@ -351,6 +520,8 @@ export function planRebalanceOrders({
     orders: [...closeOrders, ...boundedOpenOrders],
     seq,
     cooldowns: nextCooldowns,
+    flipLocks: nextFlipLocks,
+    paceLastAt: nextPaceLastAt,
     entryPrices: nextEntryPrices,
     stoppedSymbols: [...stoppedSymbols.keys()],
     targets,

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchJsonWithTimeout, fetchMarketSnapshots, MAX_ACTIVE_PERPS, PERP_SYMBOL_RE } from './hyperliquid-feeds.mjs';
-import { scorePerpSnapshot } from './signals.mjs';
+import { rankSignalsCrossSectionally, scorePerpSnapshot } from './signals.mjs';
 import {
   createInitialState,
   isProtectedBindOrder,
@@ -58,9 +58,10 @@ function apiUrl(baseUrl, path) {
 
 export async function fetchAccountAndPositions(baseUrl, apiKey) {
   const headers = { authorization: `Bearer ${apiKey}` };
-  const [account, posList] = await Promise.all([
+  const [account, posList, fillsPage] = await Promise.all([
     fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/account'), { headers }, 20_000),
     fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/positions'), { headers }, 20_000),
+    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/fills?limit=100'), { headers }, 20_000).catch(() => ({ items: [] })),
   ]);
   const equity = Number(account.equity ?? 0);
   if (!(equity > 0) || !Number.isFinite(equity)) {
@@ -83,7 +84,8 @@ export async function fetchAccountAndPositions(baseUrl, apiKey) {
       unsettledAccrual: Number(item.unsettled_accrual ?? 0),
     });
   }
-  return { account, equity, positionsBySymbol };
+  const livePerpFills = (fillsPage.items ?? []).filter((f) => PERP_SYMBOL_RE.test(String(f.symbol ?? ''))).length;
+  return { account, equity, positionsBySymbol, livePerpFills };
 }
 
 export function parseArgs(argv) {
@@ -109,17 +111,23 @@ export function resolveApiKey(dryRun) {
 
 export async function runCycle(cfg, runtimeState) {
   const nowMs = Date.now();
-  const { account, equity, positionsBySymbol } = await fetchAccountAndPositions(cfg.baseUrl, cfg.apiKey);
+  const { account, equity, positionsBySymbol, livePerpFills } = await fetchAccountAndPositions(cfg.baseUrl, cfg.apiKey);
   const buyingPower = Number(account.buying_power ?? equity);
-  const split = updateDailySplitState(runtimeState, equity, nowMs);
+  const syncedState = {
+    ...runtimeState,
+    raceFillsEstimate: Math.max(Number(runtimeState.raceFillsEstimate ?? 0), livePerpFills),
+  };
+  const split = updateDailySplitState(syncedState, equity, nowMs);
   let state = split.state;
 
-  const snapshots = await fetchMarketSnapshots(cfg.baseUrl, cfg.apiKey, cfg.symbolFilter, cfg.maxPerps);
-  const signals = snapshots.map((snap) => {
-    const pos = positionsBySymbol.get(snap.symbol);
-    const currentSide = pos ? Math.sign(pos.qty) : 0;
-    return scorePerpSnapshot(snap, currentSide);
-  });
+  const heldSymbols = new Set(positionsBySymbol.keys());
+  const snapshots = await fetchMarketSnapshots(cfg.baseUrl, cfg.apiKey, cfg.symbolFilter, cfg.maxPerps, heldSymbols);
+  const currentSides = new Map();
+  for (const [sym, pos] of positionsBySymbol.entries()) {
+    currentSides.set(sym, Math.sign(pos.qty));
+  }
+  const rawSignals = snapshots.map((snap) => scorePerpSnapshot(snap, currentSides.get(snap.symbol) ?? 0));
+  const signals = rankSignalsCrossSectionally(rawSignals, currentSides);
 
   const plan = planRebalanceOrders({
     snapshots,
@@ -135,27 +143,35 @@ export async function runCycle(cfg, runtimeState) {
     ...state,
     seq: plan.seq,
     cooldowns: plan.cooldowns,
+    flipLocks: plan.flipLocks,
+    paceLastAt: plan.paceLastAt,
     entryPrices: plan.entryPrices,
   };
 
   let grossOpenUsd = 0;
+  let netOpenUsd = 0;
   for (const pos of positionsBySymbol.values()) {
-    grossOpenUsd += Math.abs(pos.qty * (pos.markPrice || pos.avgCost || 0));
+    const signedUsd = pos.qty * (pos.markPrice || pos.avgCost || 0);
+    grossOpenUsd += Math.abs(signedUsd);
+    netOpenUsd += signedUsd;
   }
 
   const floorText = split.lockedFloorPct === null ? 'none' : `${(split.lockedFloorPct * 100).toFixed(2)}%`;
   console.log(
     `[${new Date(nowMs).toISOString()}] equity=$${equity.toFixed(2)} dayRet=${(split.dayReturnPct * 100).toFixed(3)}% ` +
     `peak=${(split.peakReturnPct * 100).toFixed(3)}% lockFloor=${floorText} halted=${split.halted} ` +
-    `openPerps=${positionsBySymbol.size} grossLev=${(grossOpenUsd / equity).toFixed(3)}x ` +
-    `signals=${signals.length} plannedOrders=${plan.orders.length}${cfg.dryRun ? ' [DRY-RUN]' : ''}`,
+    `openPerps=${positionsBySymbol.size} grossLev=${(grossOpenUsd / equity).toFixed(3)}x netDelta=${(netOpenUsd / equity).toFixed(3)}x ` +
+    `fillsEst=${state.raceFillsEstimate} signals=${signals.length} plannedOrders=${plan.orders.length}${cfg.dryRun ? ' [DRY-RUN]' : ''}`,
   );
 
   for (const sig of signals) {
+    const sideLabel = sig.holdExisting
+      ? `HOLD(${sig.desiredSide > 0 ? 'L' : 'S'})`
+      : (sig.desiredSide > 0 ? 'LONG' : sig.desiredSide < 0 ? 'SHORT' : (sig.paceEligible ? 'PACE' : 'FLAT'));
     console.log(
       `  sig ${sig.symbol.padEnd(22)} px=${sig.markPx.toFixed(4)} fund=${(sig.funding * 100).toFixed(4)}%/h ` +
-      `basis=${(sig.basisBps ?? 0).toFixed(1)}bp vol=${(sig.realizedVol * 100).toFixed(2)}% rsi=${sig.rsi.toFixed(1)} ` +
-      `score=${sig.score.toFixed(3)} side=${sig.desiredSide > 0 ? 'LONG' : sig.desiredSide < 0 ? 'SHORT' : 'FLAT'} (${sig.reason})`,
+      `eff=${(sig.efficiencyRatio ?? 0).toFixed(2)} vol=${(sig.realizedVol * 100).toFixed(2)}% rsi=${sig.rsi.toFixed(1)} ` +
+      `score=${sig.score.toFixed(3)} side=${sideLabel} (${sig.reason})`,
     );
   }
 
@@ -186,6 +202,7 @@ export async function runCycle(cfg, runtimeState) {
       const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
       const status = accepted.order?.status ?? 'accepted';
       if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
+      state.raceFillsEstimate = Number(state.raceFillsEstimate ?? 0) + 1;
       console.log(`  sent ${req.side} ${req.qty} ${req.symbol} id=${req.client_order_id} order=${orderId} status=${status} (${entry.reason})`);
       results.push({ accepted: true, orderId, status, ...entry });
     } catch (err) {
@@ -222,7 +239,7 @@ async function main() {
   const cfg = { baseUrl, apiKey, commit8, dryRun, pollSec, maxPerps, symbolFilter, stateFile };
 
   console.log(
-    `Starting Aegis Perp Basis daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
+    `Starting Aegis Basis Quant v2 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
     `pollSec=${pollSec}, maxPerps=${maxPerps}, once=${once || dryRun})`,
   );
 

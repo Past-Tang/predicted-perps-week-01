@@ -3,8 +3,9 @@
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
-export const MAX_SPREAD_BPS = 10;
-export const DEFAULT_CANDLE_COUNT = 48;
+export const MAX_SPREAD_BPS = 6;
+export const PACE_MAX_SPREAD_BPS = 3;
+export const DEFAULT_CANDLE_COUNT = 54;
 export const MAX_ACTIVE_PERPS = 10;
 
 export function extractPerpBase(symbol) {
@@ -98,7 +99,7 @@ export function computeSpreadBps(impactPxs, midPx) {
   return ((ask - bid) / ref) * 10_000;
 }
 
-export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIVE_PERPS) {
+export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIVE_PERPS, heldSymbols = null) {
   if (!Array.isArray(payload) || payload.length < 2) {
     throw new Error('Unexpected Hyperliquid metaAndAssetCtxs payload');
   }
@@ -138,28 +139,48 @@ export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIV
     });
   }
 
-  snapshots.sort((a, b) => b.dayNtlVlm - a.dayNtlVlm);
-  return snapshots.slice(0, maxPerps);
+  snapshots.sort((a, b) => {
+    const aHeld = heldSymbols?.has(a.symbol) ? 1 : 0;
+    const bHeld = heldSymbols?.has(b.symbol) ? 1 : 0;
+    if (aHeld !== bHeld) return bHeld - aHeld;
+    return b.dayNtlVlm - a.dayNtlVlm;
+  });
+  return snapshots.slice(0, Math.max(maxPerps, heldSymbols?.size ?? 0));
 }
 
-export async function fetchHyperliquidMarketCtxs(instruments, maxPerps = MAX_ACTIVE_PERPS) {
+export async function fetchHyperliquidMarketCtxs(instruments, maxPerps = MAX_ACTIVE_PERPS, heldSymbols = null) {
   const payload = await fetchJsonWithTimeout(HYPERLIQUID_INFO_URL, {
     method: 'POST',
     body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
   }, 15_000);
-  return parseMetaAndAssetCtxs(payload, instruments, maxPerps);
+  return parseMetaAndAssetCtxs(payload, instruments, maxPerps, heldSymbols);
 }
 
 export async function fetchCandles15m(base, count = DEFAULT_CANDLE_COUNT, nowMs = Date.now()) {
-  const startTime = nowMs - count * 15 * 60 * 1000;
-  const rows = await fetchJsonWithTimeout(HYPERLIQUID_INFO_URL, {
-    method: 'POST',
-    body: JSON.stringify({
-      type: 'candleSnapshot',
-      req: { coin: base, interval: '15m', startTime, endTime: nowMs },
-    }),
-  }, 15_000);
-  if (!Array.isArray(rows)) return [];
+  const startTime = nowMs - (count + 4) * 15 * 60 * 1000;
+  let rows = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      rows = await fetchJsonWithTimeout(HYPERLIQUID_INFO_URL, {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'candleSnapshot',
+          req: { coin: base, interval: '15m', startTime, endTime: nowMs },
+        }),
+      }, 15_000);
+      if (Array.isArray(rows) && rows.length >= 36) break;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  if (!Array.isArray(rows)) {
+    if (lastErr) throw lastErr;
+    return [];
+  }
   return rows
     .map((r) => ({
       t: Number(r.t),
@@ -174,10 +195,10 @@ export async function fetchCandles15m(base, count = DEFAULT_CANDLE_COUNT, nowMs 
     .slice(-count);
 }
 
-export async function fetchMarketSnapshots(baseUrl, apiKey, symbolFilter = null, maxPerps = MAX_ACTIVE_PERPS) {
+export async function fetchMarketSnapshots(baseUrl, apiKey, symbolFilter = null, maxPerps = MAX_ACTIVE_PERPS, heldSymbols = null) {
   const instruments = await discoverActivePerps(baseUrl, apiKey, symbolFilter);
   if (instruments.length === 0) return [];
-  const ctxs = await fetchHyperliquidMarketCtxs(instruments, maxPerps);
+  const ctxs = await fetchHyperliquidMarketCtxs(instruments, maxPerps, heldSymbols);
   const candleResults = await Promise.allSettled(
     ctxs.map((snap) => fetchCandles15m(snap.base, DEFAULT_CANDLE_COUNT)),
   );

@@ -8,7 +8,10 @@ import { join } from 'node:path';
 
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const EXPECTED_HANDLE = 'aegis-basis-quant';
+const EXPECTED_AGENT_ID = 'agt_ifcirinqo2c76mbtxkxrllkpmy';
 const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
 function verifyBindPayload(raw: Buffer): string {
   if (raw.length === 0 || raw.length > 16_384) {
@@ -16,18 +19,47 @@ function verifyBindPayload(raw: Buffer): string {
   }
   const parsed = JSON.parse(raw.toString('utf8')) as {
     handle?: unknown;
-    order?: { client_order_id?: unknown; symbol?: unknown };
-    receipt?: { signature?: unknown; order_id?: unknown };
+    order?: {
+      id?: unknown;
+      agent_id?: unknown;
+      asset_class?: unknown;
+      client_order_id?: unknown;
+      symbol?: unknown;
+      limit_price?: unknown;
+    };
+    receipt?: {
+      signature?: unknown;
+      order_id?: unknown;
+      agent_id?: unknown;
+      client_order_id?: unknown;
+      body_hash?: unknown;
+      commitment?: unknown;
+    };
   };
-  if (typeof parsed.handle !== 'string' || parsed.handle.length === 0) {
-    throw new Error('PREDICTED.json missing handle');
+  if (parsed.handle !== EXPECTED_HANDLE) {
+    throw new Error(`PREDICTED.json handle mismatch: expected ${EXPECTED_HANDLE}, got ${String(parsed.handle)}`);
+  }
+  if (parsed.order?.agent_id !== EXPECTED_AGENT_ID || parsed.receipt?.agent_id !== EXPECTED_AGENT_ID) {
+    throw new Error('PREDICTED.json agent_id mismatch between order and receipt');
+  }
+  if (parsed.order?.asset_class !== 'crypto' || parsed.order?.symbol !== 'BTC-USD' || parsed.order?.limit_price !== '1') {
+    throw new Error('PREDICTED.json bind order must be a resting $1 BTC-USD crypto order');
   }
   const nonce = parsed.order?.client_order_id;
-  if (typeof nonce !== 'string' || !BIND_NONCE_RE.test(nonce)) {
-    throw new Error('PREDICTED.json invalid bind client_order_id');
+  if (typeof nonce !== 'string' || !BIND_NONCE_RE.test(nonce) || parsed.receipt?.client_order_id !== nonce) {
+    throw new Error('PREDICTED.json invalid or mismatched bind client_order_id');
   }
-  if (typeof parsed.receipt?.signature !== 'string' || parsed.receipt.signature.length === 0) {
-    throw new Error('PREDICTED.json missing receipt.signature');
+  if (typeof parsed.order?.id !== 'string' || parsed.order.id.length === 0 || parsed.order.id !== parsed.receipt?.order_id) {
+    throw new Error('PREDICTED.json order.id / receipt.order_id mismatch');
+  }
+  if (typeof parsed.receipt?.body_hash !== 'string' || !HEX64_RE.test(parsed.receipt.body_hash)) {
+    throw new Error('PREDICTED.json invalid receipt.body_hash');
+  }
+  if (typeof parsed.receipt?.commitment !== 'string' || !HEX64_RE.test(parsed.receipt.commitment)) {
+    throw new Error('PREDICTED.json invalid receipt.commitment');
+  }
+  if (typeof parsed.receipt?.signature !== 'string' || parsed.receipt.signature.length < 32) {
+    throw new Error('PREDICTED.json missing or invalid receipt.signature');
   }
   return createHash('sha256').update(raw).digest('hex');
 }
