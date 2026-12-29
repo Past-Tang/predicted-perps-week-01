@@ -3,8 +3,8 @@
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
-export const MAX_SPREAD_BPS = 6;
-export const PACE_MAX_SPREAD_BPS = 3;
+export const MAX_SPREAD_BPS = 4.0;
+export const PACE_MAX_SPREAD_BPS = 3.0;
 export const DEFAULT_CANDLE_COUNT = 54;
 export const MAX_ACTIVE_PERPS = 10;
 
@@ -59,9 +59,18 @@ export async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 15_000) {
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${new URL(url).pathname}: ${text.slice(0, 240)}`);
+    let bodyJson = null;
+    try {
+      bodyJson = JSON.parse(text);
+    } catch {
+      bodyJson = null;
+    }
+    const err = new Error(`HTTP ${res.status} ${new URL(url).pathname}: ${text.slice(0, 280)}`);
+    err.status = res.status;
+    err.bodyJson = bodyJson;
+    throw err;
   }
-  return JSON.parse(text);
+  return text ? JSON.parse(text) : {};
 }
 
 export async function discoverActivePerps(baseUrl, apiKey, symbolFilter = null) {

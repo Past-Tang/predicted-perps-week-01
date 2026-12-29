@@ -8,10 +8,31 @@ import { join } from 'node:path';
 
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const EXPECTED_HANDLE = 'aegis-basis-quant';
-const EXPECTED_AGENT_ID = 'agt_ifcirinqo2c76mbtxkxrllkpmy';
+const COMPETITION_SLUG = 'predicted-perps-week-01';
+const MAKEFUN_ACCOUNT_ID = '01a26057-3570-7341-bba7-db4fc684b2f8';
+const EXPECTED_HANDLE = 'aegis-sniper-perps';
+const EXPECTED_AGENT_ID = 'agt_wpd2o3njdj6bgs7fgrqmjfroym';
+const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const BIND_NONCE_RE = /^mf1:[a-z2-7]{40}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
+
+function computeExpectedNonce(): string {
+  const preimage = `makefun predicted bind v1\n${COMPETITION_SLUG}\n${MAKEFUN_ACCOUNT_ID}\n${EXPECTED_AGENT_ID}`;
+  const digest = createHash('sha256').update(preimage, 'utf8').digest();
+  let out = '';
+  let buf = 0;
+  let bits = 0;
+  for (const byte of digest) {
+    buf = (buf << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += BASE32_ALPHABET[(buf >>> bits) & 31];
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(buf << (5 - bits)) & 31];
+  return `mf1:${out.slice(0, 40)}`;
+}
 
 function verifyBindPayload(raw: Buffer): string {
   if (raw.length === 0 || raw.length > 16_384) {
@@ -46,8 +67,9 @@ function verifyBindPayload(raw: Buffer): string {
     throw new Error('PREDICTED.json bind order must be a resting $1 BTC-USD crypto order');
   }
   const nonce = parsed.order?.client_order_id;
-  if (typeof nonce !== 'string' || !BIND_NONCE_RE.test(nonce) || parsed.receipt?.client_order_id !== nonce) {
-    throw new Error('PREDICTED.json invalid or mismatched bind client_order_id');
+  const expectedNonce = computeExpectedNonce();
+  if (typeof nonce !== 'string' || !BIND_NONCE_RE.test(nonce) || nonce !== expectedNonce || parsed.receipt?.client_order_id !== nonce) {
+    throw new Error('PREDICTED.json invalid or mismatched cryptographic bind client_order_id');
   }
   if (typeof parsed.order?.id !== 'string' || parsed.order.id.length === 0 || parsed.order.id !== parsed.receipt?.order_id) {
     throw new Error('PREDICTED.json order.id / receipt.order_id mismatch');

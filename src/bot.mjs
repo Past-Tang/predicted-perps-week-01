@@ -13,9 +13,12 @@ import { fetchJsonWithTimeout, fetchMarketSnapshots, MAX_ACTIVE_PERPS, PERP_SYMB
 import { rankSignalsCrossSectionally, scorePerpSnapshot } from './signals.mjs';
 import {
   createInitialState,
+  floorToIncrement,
+  formatQty,
   isProtectedBindOrder,
   isValidRaceCommit8,
   planRebalanceOrders,
+  RISK_DEFAULTS,
   updateDailySplitState,
 } from './risk.mjs';
 
@@ -58,10 +61,11 @@ function apiUrl(baseUrl, path) {
 
 export async function fetchAccountAndPositions(baseUrl, apiKey) {
   const headers = { authorization: `Bearer ${apiKey}` };
-  const [account, posList, fillsPage] = await Promise.all([
+  const [account, posList, fillsPage, openOrdersPage] = await Promise.all([
     fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/account'), { headers }, 20_000),
     fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/positions'), { headers }, 20_000),
-    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/fills?limit=100'), { headers }, 20_000).catch(() => ({ items: [] })),
+    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/fills?limit=200'), { headers }, 20_000).catch(() => ({ items: [] })),
+    fetchJsonWithTimeout(apiUrl(baseUrl, '/v1/orders?status=open'), { headers }, 20_000).catch(() => ({ items: [] })),
   ]);
   const equity = Number(account.equity ?? 0);
   if (!(equity > 0) || !Number.isFinite(equity)) {
@@ -85,7 +89,39 @@ export async function fetchAccountAndPositions(baseUrl, apiKey) {
     });
   }
   const livePerpFills = (fillsPage.items ?? []).filter((f) => PERP_SYMBOL_RE.test(String(f.symbol ?? ''))).length;
-  return { account, equity, positionsBySymbol, livePerpFills };
+  const openPerpOrders = (openOrdersPage.items ?? []).filter((o) => !isProtectedBindOrder(o) && PERP_SYMBOL_RE.test(String(o.symbol ?? '')));
+  return { account, equity, positionsBySymbol, livePerpFills, openPerpOrders };
+}
+
+export function buildVolumeCapRetryOrder(entry, errBodyJson, commit8, nextSeq, cfg = RISK_DEFAULTS) {
+  const details = errBodyJson?.details ?? errBodyJson?.error?.details ?? null;
+  const reason = details?.reason ?? errBodyJson?.reason ?? '';
+  const nearest = Array.isArray(details?.nearest_prices) ? details.nearest_prices : null;
+  if (reason === 'price_increment' && nearest && nearest.length > 0 && entry.request.type === 'limit') {
+    const chosenPrice = entry.request.side === 'buy' ? String(nearest[nearest.length - 1]) : String(nearest[0]);
+    return {
+      ...entry.request,
+      client_order_id: `mf1.${commit8}.${nextSeq}`,
+      limit_price: chosenPrice,
+    };
+  }
+  const maxQty = Number(details?.max_qty ?? 0);
+  if (reason !== 'volume_cap' && !(maxQty > 0)) return null;
+  if (!(maxQty > 0)) return null;
+  const meta = entry.meta ?? {};
+  const inc = meta.qtyIncrement ?? 0.0001;
+  const dec = meta.qtyDecimals ?? 4;
+  const minQty = meta.minQty ?? inc;
+  const markPx = meta.markPx ?? 0;
+  const scaledQty = floorToIncrement(maxQty * (cfg.volumeCapRetryFactor ?? 0.88), inc, dec);
+  if (scaledQty < minQty || (markPx > 0 && scaledQty * markPx < cfg.minOrderUsd)) {
+    return null;
+  }
+  return {
+    ...entry.request,
+    client_order_id: `mf1.${commit8}.${nextSeq}`,
+    qty: formatQty(scaledQty, dec),
+  };
 }
 
 export function parseArgs(argv) {
@@ -111,7 +147,7 @@ export function resolveApiKey(dryRun) {
 
 export async function runCycle(cfg, runtimeState) {
   const nowMs = Date.now();
-  const { account, equity, positionsBySymbol, livePerpFills } = await fetchAccountAndPositions(cfg.baseUrl, cfg.apiKey);
+  const { account, equity, positionsBySymbol, livePerpFills, openPerpOrders } = await fetchAccountAndPositions(cfg.baseUrl, cfg.apiKey);
   const buyingPower = Number(account.buying_power ?? equity);
   const syncedState = {
     ...runtimeState,
@@ -119,6 +155,24 @@ export async function runCycle(cfg, runtimeState) {
   };
   const split = updateDailySplitState(syncedState, equity, nowMs);
   let state = split.state;
+
+  // Clean up any stale (>90s) or halted resting perp collared-limit orders (TRIPLE-LOCKED against touching mf1: bind order).
+  const activeWorkingSymbols = new Set();
+  if (openPerpOrders.length > 0) {
+    for (const ord of openPerpOrders) {
+      if (isProtectedBindOrder(ord)) continue;
+      const acceptedAtMs = Date.parse(String(ord.accepted_at ?? ''));
+      const ageMs = Number.isFinite(acceptedAtMs) ? nowMs - acceptedAtMs : 999_999;
+      if (!cfg.dryRun && (state.dayHalted || ageMs >= 90_000)) {
+        await fetchJsonWithTimeout(apiUrl(cfg.baseUrl, `/v1/orders/${encodeURIComponent(ord.id)}`), {
+          method: 'DELETE',
+          headers: { authorization: `Bearer ${cfg.apiKey}` },
+        }, 15_000).catch(() => null);
+      } else if (ageMs < 90_000) {
+        activeWorkingSymbols.add(String(ord.symbol ?? ''));
+      }
+    }
+  }
 
   const heldSymbols = new Set(positionsBySymbol.keys());
   const snapshots = await fetchMarketSnapshots(cfg.baseUrl, cfg.apiKey, cfg.symbolFilter, cfg.maxPerps, heldSymbols);
@@ -133,6 +187,7 @@ export async function runCycle(cfg, runtimeState) {
     snapshots,
     signals,
     positionsBySymbol,
+    pendingSymbols: activeWorkingSymbols,
     equity,
     state,
     commit8: cfg.commit8,
@@ -188,7 +243,8 @@ export async function runCycle(cfg, runtimeState) {
       continue;
     }
     if (cfg.dryRun) {
-      console.log(`  [DRY-RUN] would ${req.side} ${req.qty} ${req.symbol} (~$${entry.estNotionalUsd.toFixed(2)}) tag=${req.client_order_id} (${entry.reason})`);
+      const pxDesc = req.limit_price ? `@<=${req.limit_price}` : '@mkt';
+      console.log(`  [DRY-RUN] would ${req.side} ${req.qty} ${req.symbol} ${pxDesc} (~$${entry.estNotionalUsd.toFixed(2)}) tag=${req.client_order_id} (${entry.reason})`);
       if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
       results.push({ dryRun: true, ...entry });
       continue;
@@ -202,10 +258,35 @@ export async function runCycle(cfg, runtimeState) {
       const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
       const status = accepted.order?.status ?? 'accepted';
       if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
-      state.raceFillsEstimate = Number(state.raceFillsEstimate ?? 0) + 1;
+      if (status === 'filled' || status === 'partially_filled') {
+        state.raceFillsEstimate = Number(state.raceFillsEstimate ?? 0) + 1;
+      }
       console.log(`  sent ${req.side} ${req.qty} ${req.symbol} id=${req.client_order_id} order=${orderId} status=${status} (${entry.reason})`);
       results.push({ accepted: true, orderId, status, ...entry });
     } catch (err) {
+      if (err.status === 422 && err.bodyJson) {
+        state.seq = Number(state.seq ?? Math.floor(nowMs / 1000)) + 1;
+        const retryReq = buildVolumeCapRetryOrder(entry, err.bodyJson, cfg.commit8, state.seq);
+        if (retryReq) {
+          try {
+            const retried = await fetchJsonWithTimeout(apiUrl(cfg.baseUrl, '/v1/orders'), {
+              method: 'POST',
+              headers: { authorization: `Bearer ${cfg.apiKey}` },
+              body: JSON.stringify(retryReq),
+            }, 25_000);
+            const rOrderId = retried.receipt?.order_id ?? retried.order?.id ?? '';
+            const rStatus = retried.order?.status ?? 'accepted';
+            if (rStatus === 'filled' || rStatus === 'partially_filled') {
+              state.raceFillsEstimate = Number(state.raceFillsEstimate ?? 0) + 1;
+            }
+            console.log(`  volume_cap retry sent ${retryReq.side} ${retryReq.qty} ${retryReq.symbol} id=${retryReq.client_order_id} order=${rOrderId} status=${rStatus}`);
+            results.push({ accepted: true, retried: true, orderId: rOrderId, status: rStatus, ...entry });
+            continue;
+          } catch (retryErr) {
+            console.error(`  volume_cap retry refused ${req.symbol}: ${retryErr.message}`);
+          }
+        }
+      }
       console.error(`  order refused ${req.symbol} id=${req.client_order_id}: ${err.message}`);
       results.push({ accepted: false, error: err.message, ...entry });
     }
@@ -239,7 +320,7 @@ async function main() {
   const cfg = { baseUrl, apiKey, commit8, dryRun, pollSec, maxPerps, symbolFilter, stateFile };
 
   console.log(
-    `Starting Aegis Basis Quant v2 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
+    `Starting Aegis Sniper Perps v3 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
     `pollSec=${pollSec}, maxPerps=${maxPerps}, once=${once || dryRun})`,
   );
 

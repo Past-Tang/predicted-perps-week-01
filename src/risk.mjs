@@ -4,31 +4,35 @@
 import { PERP_SYMBOL_RE } from './hyperliquid-feeds.mjs';
 
 export const RISK_DEFAULTS = {
-  maxGrossLeverage: 0.75, // v2 MPPM(10) low-variance cap: <= 0.75x gross notional
-  maxNetDeltaFrac: 0.35, // beta cap: |longNotional - shortNotional| <= 0.35 * equity
-  maxSinglePerpFrac: 0.16, // max 16% equity per perp
-  maxOrderFrac: 0.10, // max 10% equity per single order (safely below 25% cap)
-  maxConcurrentPositions: 3, // max 3 open perps at once
-  minRebalanceFrac: 0.022, // 2.2% rebalance deadband on full positions
+  maxGrossLeverage: 0.30, // v3 MPPM(10) sniper cap: <= 0.30x ($30,000) gross notional
+  maxNetDeltaFrac: 0.20, // v3 directional beta cap: |longNotional - shortNotional| <= 0.20x ($20,000)
+  maxSinglePerpFrac: 0.11, // max 11% ($11,000) equity per symbol
+  maxOrderFrac: 0.11, // max 11% equity per single order
+  maxConcurrentPositions: 3, // max 3 concurrent positions
+  minRebalanceUsd: 1600, // absolute deadband floor ($1,600)
+  relativeDeadbandFrac: 0.25, // 25% relative notional deadband: |target - current| >= max($1600, 0.25*|target|)
   minOrderUsd: 50,
-  targetBarVol: 0.0028, // 28 bps per 15m bar reference volatility
-  perPositionStopPct: 0.015, // -1.5% adverse mark move closes single perp (<= 0.24% equity impact)
-  breakevenArmPct: 0.0065, // once unrealized >= +0.65%, arm profit-protect stop
-  breakevenLockPct: 0.0018, // lock +0.18% gain on armed winners
-  flipCooldownMs: 20 * 60 * 1000, // 20m per-symbol flip/whipsaw cooldown
-  stopCooldownMs: 30 * 60 * 1000, // 30m cooldown after per-position stop
-  dailyStopLossPct: -0.0035, // -0.35% UTC daily split hard stop
+  limitCollarBps: 8, // 8 bps marketable collared-limit buffer on entries/slices
+  targetBarVol: 0.0026, // 26 bps per 15m bar reference volatility
+  perPositionStopPct: 0.011, // -1.1% adverse mark move closes single perp (<= 0.12% equity impact)
+  breakevenArmPct: 0.0048, // once unrealized >= +0.48%, arm profit-protect stop
+  breakevenLockPct: 0.0015, // lock +0.15% gain on armed winners
+  flipCooldownMs: 40 * 60 * 1000, // 40m per-symbol anti-whipsaw flip-lock after ANY close
+  stopCooldownMs: 40 * 60 * 1000, // 40m cooldown after per-position stop
+  dailyStopLossPct: -0.0018, // -0.18% (-$180) UTC daily split hard stop
+  postHaltUnlockDelayMs: 5_000, // wait until 00:00:05Z next UTC day after a halted split
   profitLockTiers: [
-    { peakPct: 0.0135, lockPct: 0.0098 },
-    { peakPct: 0.0075, lockPct: 0.0050 },
-    { peakPct: 0.0040, lockPct: 0.0024 },
-    { peakPct: 0.0018, lockPct: 0.0008 },
+    { peakPct: 0.0110, lockPct: 0.0080 },
+    { peakPct: 0.0060, lockPct: 0.0042 },
+    { peakPct: 0.0030, lockPct: 0.0018 },
+    { peakPct: 0.0014, lockPct: 0.0006 },
   ],
-  paceTargetFills: 12, // ensure gates.window_fills >= 10 comfortably with low variance
-  paceSliceUsd: 2200, // compact $1,500-$3,000 calibrated slice
+  paceTargetFills: 14, // disable all PACE probes completely once window_fills >= 14
+  paceSliceUsd: 1850, // calibrated $1,500-$2,200 collared-limit slice
   paceMinUsd: 1500,
-  paceMaxUsd: 3000,
-  paceCooldownMs: 12 * 60 * 1000, // stagger pace slices across time
+  paceMaxUsd: 2200,
+  paceCooldownMs: 40 * 60 * 1000, // 40m stagger between pace probes per symbol
+  volumeCapRetryFactor: 0.88, // adaptive HTTP 422 volume_cap retry multiplier (details.max_qty * 0.88)
 };
 
 export function utcDayKey(nowMs = Date.now()) {
@@ -60,6 +64,7 @@ export function createInitialState(equity, nowMs = Date.now()) {
     dayLockedFloorPct: null,
     dayHalted: false,
     dayHaltReason: null,
+    postHaltUnlockAtMs: 0,
     raceFillsEstimate: 0,
     cooldowns: {}, // { symbol: unlockTimestampMs }
     flipLocks: {}, // { symbol: { closedSide, untilMs } }
@@ -68,7 +73,11 @@ export function createInitialState(equity, nowMs = Date.now()) {
   };
 }
 
-/** Updates UTC daily split boundary, peak equity, hard stop-loss, and 4-tier profit-lock ratchet. */
+/**
+ * Seamless 00:00:00Z UTC split rollover (never auto-flattening healthy positions at midnight!),
+ * early 4-tier profit-lock ratchet (+0.14/+0.30/+0.60/+1.10%), and -0.18% daily hard stop.
+ * If the previous day halted to cash, waits until 00:00:05Z before unlocking new entries.
+ */
 export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = RISK_DEFAULTS) {
   const day = utcDayKey(nowMs);
   const next = {
@@ -80,12 +89,15 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
   };
 
   if (next.utcDay !== day || !(next.dayOpenEquity > 0)) {
+    const wasHalted = Boolean(next.dayHalted && next.utcDay && next.utcDay !== day);
+    const dayStartMs = Date.parse(`${day}T00:00:00.000Z`);
     next.utcDay = day;
     next.dayOpenEquity = equity;
     next.dayPeakEquity = equity;
     next.dayLockedFloorPct = null;
     next.dayHalted = false;
     next.dayHaltReason = null;
+    next.postHaltUnlockAtMs = wasHalted ? dayStartMs + (cfg.postHaltUnlockDelayMs ?? 5_000) : 0;
   }
 
   if (equity > next.dayPeakEquity) {
@@ -108,19 +120,21 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
   if (!next.dayHalted) {
     if (dayReturnPct <= cfg.dailyStopLossPct) {
       next.dayHalted = true;
-      next.dayHaltReason = `daily_stop_loss_${(dayReturnPct * 100).toFixed(2)}pct`;
+      next.dayHaltReason = `daily_stop_loss_${(dayReturnPct * 100).toFixed(3)}pct`;
     } else if (next.dayLockedFloorPct !== null && dayReturnPct <= next.dayLockedFloorPct) {
       next.dayHalted = true;
-      next.dayHaltReason = `profit_lock_hit_${(dayReturnPct * 100).toFixed(2)}pct_floor_${(next.dayLockedFloorPct * 100).toFixed(2)}pct`;
+      next.dayHaltReason = `profit_lock_hit_${(dayReturnPct * 100).toFixed(3)}pct_floor_${(next.dayLockedFloorPct * 100).toFixed(2)}pct`;
     }
   }
 
+  const awaitingMidnightUnlock = !next.dayHalted && Number(next.postHaltUnlockAtMs ?? 0) > nowMs;
   return {
     state: next,
     dayReturnPct,
     peakReturnPct,
     lockedFloorPct: next.dayLockedFloorPct,
     halted: next.dayHalted,
+    awaitingMidnightUnlock,
     haltReason: next.dayHaltReason,
   };
 }
@@ -138,6 +152,47 @@ export function floorToIncrement(rawQty, qtyIncrement, qtyDecimals = null) {
 
 export function formatQty(qty, qtyDecimals) {
   return Number(qty).toFixed(Math.max(0, qtyDecimals));
+}
+
+/** Count significant digits in a plain decimal price string (e.g. "0.80288" -> 5, "49930" -> 4). */
+export function countSignificantFigures(priceStr) {
+  const clean = String(priceStr ?? '').trim().replace(/^-/, '');
+  if (!/^\d+(\.\d+)?$/.test(clean)) return 99;
+  if (!clean.includes('.')) {
+    return clean.replace(/^0+/, '').replace(/0+$/, '').length || 1;
+  }
+  const stripped = clean.replace('.', '').replace(/^0+/, '');
+  return stripped.length || 1;
+}
+
+/**
+ * Formats a marketable collared limit price valid for Hyperliquid perpetuals on predicted.gg:
+ * exact multiple of `priceIncrement` AND at most 5 significant figures (or whole integer).
+ */
+export function formatHyperliquidLimitPrice(markPx, priceIncrement, side, collarBps = RISK_DEFAULTS.limitCollarBps) {
+  const px = Number(markPx);
+  const inc = Number(priceIncrement ?? 0) > 0 ? Number(priceIncrement) : 0.0001;
+  if (!(px > 0)) throw new Error(`Invalid markPx for limit price: ${String(markPx)}`);
+  const mult = side === 'buy' ? 1 + collarBps / 10_000 : 1 - collarBps / 10_000;
+  const raw = px * mult;
+
+  let effectiveStep;
+  if (raw >= 10_000 && inc <= 1 && Math.abs(Math.round(1 / inc) - 1 / inc) < 1e-6) {
+    effectiveStep = 1;
+  } else {
+    const sig5Step = 10 ** Math.floor(Math.log10(raw) - 4);
+    effectiveStep = Math.max(sig5Step, inc);
+    // Ensure effectiveStep is an integer multiple of inc
+    const ratio = Math.ceil(effectiveStep / inc - 1e-9);
+    effectiveStep = ratio * inc;
+  }
+
+  const ticks = side === 'buy'
+    ? Math.ceil(raw / effectiveStep - 1e-9)
+    : Math.floor(raw / effectiveStep + 1e-9);
+  const snapped = Math.max(effectiveStep, ticks * effectiveStep);
+  const decimals = effectiveStep >= 1 ? 0 : Math.max(0, Math.round(-Math.log10(effectiveStep)));
+  return snapped.toFixed(decimals).replace(/\.0+$/, '').replace(/(\.\d*?[1-9])0+$/, '$1');
 }
 
 export function enforceGrossAndNetCaps(notionalMap, equity, cfg = RISK_DEFAULTS) {
@@ -187,8 +242,10 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
   if (state.dayHalted || !(equity > 0)) {
     return targets;
   }
+  const entriesLockedUntilMidnight = Number(state.postHaltUnlockAtMs ?? 0) > nowMs;
+  const fillsSoFar = Number(state.raceFillsEstimate ?? 0);
 
-  // Partition candidates into: (a) continuing existing positions, (b) fresh conviction entries, (c) low-variance pace slices.
+  // Partition candidates into: (a) continuing existing positions, (b) fresh sniper entries, (c) calibrated <14-fill pace probes.
   const heldContinuing = [];
   const freshConviction = [];
   const paceCandidates = [];
@@ -207,40 +264,47 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
     }
 
     const cooldownUntil = Number(state.cooldowns?.[sig.symbol] ?? 0);
-    if (nowMs < cooldownUntil) continue;
-
-    // Enforce 20-minute flip lock so a closed LONG cannot immediately whipsaw into SHORT (or vice versa).
     const flipLock = state.flipLocks?.[sig.symbol];
     const desiredSide = sig.desiredSide;
-    if (desiredSide !== 0 && flipLock && nowMs < Number(flipLock.untilMs ?? 0) && desiredSide !== flipLock.closedSide) {
+
+    // If we already hold an aligned position that passes hold threshold (including a riding PACE probe), keep it!
+    if (currentSide !== 0 && desiredSide === currentSide) {
+      const volScale = Math.min(1.20, Math.max(0.45, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
+      const convictionScale = Math.min(1, Math.max(0.60, Math.abs(sig.score)));
+      const fullTargetUsd = currentSide * Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale) * equity;
+      // Do not artificially inflate a compact PACE probe to full size unless full sniper entry conviction is met.
+      const keepUsd = Math.abs(sig.score) >= 0.42 && (sig.efficiencyRatio ?? 0) >= 0.32
+        ? fullTargetUsd
+        : currentNotional;
+      heldContinuing.push({ sig, desiredUsd: keepUsd, lockedHold: false });
       continue;
     }
-    // Also prevent in-position single-tick side flip within 20 minutes of opening (flatten instead).
+
+    // Block new entries before 00:00:05Z post-halt unlock or while inside 40m anti-whipsaw cooldown.
+    if (entriesLockedUntilMidnight || nowMs < cooldownUntil) continue;
+    if (flipLock && nowMs < Number(flipLock.untilMs ?? 0)) continue;
+
+    // Also prevent in-position single-tick side flip within 40 minutes of opening (flatten instead).
     const openedAtMs = Number(state.entryPrices?.[sig.symbol]?.openedAtMs ?? 0);
     if (currentSide !== 0 && desiredSide !== 0 && desiredSide !== currentSide && openedAtMs > 0 && nowMs - openedAtMs < cfg.flipCooldownMs) {
       continue;
     }
 
     if (desiredSide !== 0) {
-      const volScale = Math.min(1.25, Math.max(0.40, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
-      const convictionScale = Math.min(1, Math.max(0.55, Math.abs(sig.score)));
+      const volScale = Math.min(1.20, Math.max(0.45, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
+      const convictionScale = Math.min(1, Math.max(0.60, Math.abs(sig.score)));
       const absFrac = Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale);
       const desiredUsd = desiredSide * absFrac * equity;
-      if (currentSide === desiredSide) {
-        heldContinuing.push({ sig, desiredUsd, lockedHold: false });
-      } else {
-        freshConviction.push({ sig, desiredUsd });
-      }
+      freshConviction.push({ sig, desiredUsd });
       continue;
     }
 
-    // Pace helper: when cumulative fills < paceTargetFills (12), allow compact $1,500-$3,000 slice on tight-spread majors.
-    const fillsSoFar = Number(state.raceFillsEstimate ?? 0);
+    // Calibrated PACE probes: strictly ONLY while window_fills < 14; once >= 14, disabled completely!
     const lastPaceAt = Number(state.paceLastAt?.[sig.symbol] ?? 0);
-    if (fillsSoFar < cfg.paceTargetFills && sig.paceEligible && (currentSide !== 0 || nowMs - lastPaceAt >= cfg.paceCooldownMs)) {
+    if (fillsSoFar < cfg.paceTargetFills && sig.paceEligible && currentSide === 0 && nowMs - lastPaceAt >= cfg.paceCooldownMs) {
       const paceSide = Math.sign(sig.score);
-      if (paceSide !== 0 && !(flipLock && nowMs < Number(flipLock.untilMs ?? 0) && paceSide !== flipLock.closedSide)) {
-        const sliceUsd = Math.min(cfg.paceMaxUsd, Math.max(cfg.paceMinUsd, Math.min(cfg.paceSliceUsd, equity * 0.025)));
+      if (paceSide !== 0) {
+        const sliceUsd = Math.min(cfg.paceMaxUsd, Math.max(cfg.paceMinUsd, cfg.paceSliceUsd));
         paceCandidates.push({ sig, desiredUsd: paceSide * sliceUsd, isPace: true });
       }
     }
@@ -308,6 +372,7 @@ export function planRebalanceOrders({
   snapshots,
   signals,
   positionsBySymbol,
+  pendingSymbols = new Set(),
   equity,
   state,
   commit8,
@@ -366,6 +431,10 @@ export function planRebalanceOrders({
 
   for (const symbol of allSymbols) {
     if (!PERP_SYMBOL_RE.test(symbol)) continue;
+    // Skip duplicate non-emergency orders while an active perp order is already working on the venue.
+    if (!state.dayHalted && !stoppedSymbols.has(symbol) && pendingSymbols.has(symbol)) {
+      continue;
+    }
     const snap = bySymbol.get(symbol);
     const pos = positionsBySymbol.get(symbol) ?? { qty: 0, avgCost: 0, markPrice: 0 };
     const markPx = snap?.markPx ?? pos.markPrice ?? 0;
@@ -384,27 +453,34 @@ export function planRebalanceOrders({
       : (targets.has(symbol) ? targets.get(symbol) : currentNotional);
     const deltaNotional = targetNotional - currentNotional;
 
+    const fillsUnderPaceCap = Number(state.raceFillsEstimate ?? 0) < cfg.paceTargetFills;
     const isPaceSlice = !state.dayHalted
-      && Number(state.raceFillsEstimate ?? 0) < cfg.paceTargetFills
-      && Math.abs(targetNotional) >= cfg.paceMinUsd * 0.85
+      && fillsUnderPaceCap
+      && currentQty === 0
+      && Math.abs(targetNotional) >= cfg.paceMinUsd * 0.95
       && Math.abs(targetNotional) <= cfg.paceMaxUsd * 1.05;
-    const rebalanceFloorUsd = isPaceSlice
-      ? cfg.paceMinUsd * 0.8
-      : Math.max(cfg.minOrderUsd, equity * cfg.minRebalanceFrac);
+
+    // 25% relative notional deadband: |targetUsd - currentUsd| >= max($1,600, 0.25 * |targetUsd|)
+    const minDeadbandUsd = isPaceSlice
+      ? cfg.paceMinUsd * 0.95
+      : Math.max(cfg.minRebalanceUsd ?? 1600, (cfg.relativeDeadbandFrac ?? 0.25) * Math.abs(targetNotional));
 
     const isFullExit = Math.abs(targetNotional) < 1e-6 && Math.abs(currentQty) > 0;
     const isFlip = currentQty !== 0 && targetNotional !== 0 && Math.sign(currentQty) !== Math.sign(targetNotional);
-    if (!isFullExit && !isFlip && Math.abs(deltaNotional) < rebalanceFloorUsd) {
+    if (!isFullExit && !isFlip && Math.abs(deltaNotional) < minDeadbandUsd) {
       continue;
     }
 
     const inc = snap?.qtyIncrement ?? 0.0001;
     const dec = snap?.qtyDecimals ?? 4;
     const minQty = snap?.minQty ?? inc;
+    const pxInc = snap?.priceIncrement ?? 0.0001;
 
     if (isFullExit || isFlip) {
       const closeSide = currentQty > 0 ? 'sell' : 'buy';
       const closeQty = Math.abs(currentQty);
+      // Enforce 40m per-symbol anti-whipsaw cooldown & flip-lock after ANY close!
+      nextCooldowns[symbol] = nowMs + cfg.flipCooldownMs;
       nextFlipLocks[symbol] = { closedSide: Math.sign(currentQty), untilMs: nowMs + cfg.flipCooldownMs };
       delete nextEntryPrices[symbol];
       if (closeQty >= minQty * 0.5) {
@@ -412,6 +488,7 @@ export function planRebalanceOrders({
         closeOrders.push({
           priority: 'close',
           reason: state.dayHalted ? state.dayHaltReason : stoppedSymbols.has(symbol) ? stoppedSymbols.get(symbol) : isFlip ? 'signal_flip_close' : 'signal_exit',
+          meta: { qtyIncrement: inc, qtyDecimals: dec, minQty, priceIncrement: pxInc, markPx },
           request: {
             client_order_id: `mf1.${commit8}.${seq}`,
             symbol,
@@ -424,33 +501,17 @@ export function planRebalanceOrders({
           estNotionalUsd: Math.abs(currentNotional),
         });
       }
-      if (!isFlip || state.dayHalted || stoppedSymbols.has(symbol)) continue;
-      // After close, open capped slice on the new side.
-      const openUsd = Math.min(Math.abs(targetNotional), maxOrderUsd);
-      const openQty = floorToIncrement(openUsd / markPx, inc, dec);
-      if (openQty >= minQty && openUsd >= cfg.minOrderUsd) {
-        seq += 1;
-        openOrders.push({
-          priority: 'open',
-          reason: 'signal_flip_open',
-          request: {
-            client_order_id: `mf1.${commit8}.${seq}`,
-            symbol,
-            asset_class: 'crypto',
-            side: targetNotional > 0 ? 'buy' : 'sell',
-            type: 'market',
-            qty: formatQty(openQty, dec),
-            time_in_force: 'gtc',
-          },
-          estNotionalUsd: openQty * markPx,
-        });
-      }
+      // Because 40m anti-whipsaw flip-lock activates on close, never flip straight into the opposite side on the same tick.
       continue;
     }
 
-    // Same-side scale up or partial trim. If <12 fills so far, slice additions cleanly to build window_fills safely.
+    // Same-side scale up, fresh sniper entry, or partial trim.
     const reducing = Math.abs(targetNotional) < Math.abs(currentNotional);
-    const sliceCapUsd = !reducing && Number(state.raceFillsEstimate ?? 0) < cfg.paceTargetFills && sig?.paceEligible
+    if (reducing) {
+      nextCooldowns[symbol] = nowMs + cfg.flipCooldownMs;
+    }
+    // Use $1,500-$2,200 collared-limit slices while window_fills < 14; full single-order cap once >= 14.
+    const sliceCapUsd = !reducing && fillsUnderPaceCap
       ? Math.min(maxOrderUsd, cfg.paceMaxUsd)
       : maxOrderUsd;
     const cappedDeltaUsd = reducing
@@ -462,18 +523,33 @@ export function planRebalanceOrders({
     if (!reducing && isPaceSlice) {
       nextPaceLastAt[symbol] = nowMs;
     }
+    const side = deltaNotional > 0 ? 'buy' : 'sell';
+    const useCollaredLimit = !reducing;
+    const request = useCollaredLimit
+      ? {
+          client_order_id: `mf1.${commit8}.${seq}`,
+          symbol,
+          asset_class: 'crypto',
+          side,
+          type: 'limit',
+          qty: formatQty(qty, dec),
+          limit_price: formatHyperliquidLimitPrice(markPx, pxInc, side, cfg.limitCollarBps),
+          time_in_force: 'gtc',
+        }
+      : {
+          client_order_id: `mf1.${commit8}.${seq}`,
+          symbol,
+          asset_class: 'crypto',
+          side,
+          type: 'market',
+          qty: formatQty(qty, dec),
+          time_in_force: 'gtc',
+        };
     const orderEntry = {
       priority: reducing ? 'close' : 'open',
-      reason: reducing ? 'risk_trim' : (isPaceSlice ? 'pace_calibrated_slice' : 'signal_scale_in'),
-      request: {
-        client_order_id: `mf1.${commit8}.${seq}`,
-        symbol,
-        asset_class: 'crypto',
-        side: deltaNotional > 0 ? 'buy' : 'sell',
-        type: 'market',
-        qty: formatQty(qty, dec),
-        time_in_force: 'gtc',
-      },
+      reason: reducing ? 'risk_trim' : (isPaceSlice ? 'pace_calibrated_slice' : 'sniper_entry'),
+      meta: { qtyIncrement: inc, qtyDecimals: dec, minQty, priceIncrement: pxInc, markPx },
+      request,
       estNotionalUsd: qty * markPx,
     };
     if (reducing) closeOrders.push(orderEntry);

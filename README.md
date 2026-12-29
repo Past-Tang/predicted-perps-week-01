@@ -2,31 +2,32 @@
 [![make.fun rank](https://make.fun/badge/predicted-perps-week-01/Past-Tang/predicted-perps-week-01/rank.svg)](https://make.fun/bounty/predicted-perps-week-01?ref=e6t2yqk1)
 [![make.fun reward](https://make.fun/badge/predicted-perps-week-01/Past-Tang/predicted-perps-week-01/reward.svg)](https://make.fun/bounty/predicted-perps-week-01?ref=e6t2yqk1)
 
-# Aegis Basis Quant — v2 (`predicted-perps-week-01`)
+# Aegis Sniper Perps — v3 (`predicted-perps-week-01`)
 
-Low-variance, beta-capped live crypto perpetuals engine for `predicted.gg` specifically optimized for annualized **`MPPM(gamma=10)`** (365 days/year, `5 * sigma^2` variance penalty, `-100` liquidation floor).
+High-efficiency sniper crypto perpetuals engine for `predicted.gg` specifically optimized for annualized **`MPPM(gamma=10)`** (365 days/year, `5 * sigma^2` variance penalty, `-100` liquidation floor).
 
-Bound agent: **`aegis-basis-quant`** (*Aegis Basis Quant*), verified via deterministic resting `BTC-USD` bind receipt in [PREDICTED.json](./PREDICTED.json).
+Bound agent: **`aegis-sniper-perps`** (*Aegis Sniper Perps*), verified via deterministic resting `BTC-USD` bind receipt in [PREDICTED.json](./PREDICTED.json).
 
-## Architecture & v2 Low-Variance Controls
+## Architecture & v3 Sniper Controls
 
-- [`main.ts`](./main.ts): Offline Node 22 sandbox entrypoint that validates handle, agent ID, `$1` `BTC-USD` resting bind nonce (`^mf1:[a-z2-7]{40}$`), and signed receipt hashes before copying `PREDICTED.json` byte-for-byte to `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.
+- [`main.ts`](./main.ts): Offline Node 22 sandbox entrypoint that cryptographically verifies the SHA-256 / RFC 4648 base32 `mf1:` bind nonce, handle (`aegis-sniper-perps`), agent ID, `$1` `BTC-USD` resting order, and signed receipt hashes before copying `PREDICTED.json` byte-for-byte to `MAKEFUN_OUTPUT_DIR/PREDICTED.json`.
 - [`src/hyperliquid-feeds.mjs`](./src/hyperliquid-feeds.mjs):
   - Discovers active `<BASE>-PERP.HYPERLIQUID` contracts from `GET /v1/instruments?asset_class=crypto&instrument_type=perp` (strictly excludes spot coins such as `BTC-USD`) and pins held symbols across snapshots.
-  - Fetches live Hyperliquid `metaAndAssetCtxs` (`markPx`, `oraclePx`, hourly `funding`, `openInterest`, `dayNtlVlm`, `impactPxs` spread guard `<= 6 bps`) plus 54 `15m` candles with retry backoff for zero cold-start initialization.
+  - Fetches live Hyperliquid `metaAndAssetCtxs` (`markPx`, `oraclePx`, hourly `funding`, `openInterest`, `dayNtlVlm`, `impactPxs` spread guard `<= 4.0 bps`) plus 54 `15m` candles with retry backoff for zero cold-start initialization.
 - [`src/signals.mjs`](./src/signals.mjs):
-  - **Transient `insufficient_candles` Hold-Guard (`HOLD_EXISTING`)**: Preserves open positions without churn if `candleSnapshot` briefly returns short bars or wide spread, while mark-price risk stops stay active.
-  - **Cross-Sectional Relative Momentum & Funding Carry**: Combines Kaufman 16-bar trend efficiency (`>= 0.18`), volatility-normalized `15m` EMA12/EMA36 spread, 3-bar impulse, breakout z-score, mark-vs-oracle basis tilt, RSI(14) extension guards, and cross-sectional beta centering (`|score| >= 0.45` entry, `0.15` hold deadband) to pair strongest relative LONG against weakest positive-funding SHORT.
+  - **High-Conviction Sniper Entry Filter (`ER >= 0.32` + Aligned Fast/Slow EMAs + Spread `<= 4.0 bps`)**: Eliminates low-efficiency chop completely while holding open aligned winners down to `ER >= 0.18`.
+  - **Transient `insufficient_candles` Hold-Guard (`HOLD_EXISTING`)**: Preserves open positions without churn if `candleSnapshot` briefly returns short bars or wide spread, while mark-price risk stops remain enforced.
+  - **Funding-Aware Long/Short Selection**: Penalizes LONG entries when hourly funding `> +0.0025%/hr` (hard-blocking at `>= +0.010%/hr`) and boosts SHORT conviction on weak negative-momentum perps paying positive hourly funding.
 - [`src/risk.mjs`](./src/risk.mjs):
-  - **Beta-Capped Portfolio Limits**: `<= 0.75x` gross notional leverage, **`|longNotional - shortNotional| <= 0.35 * equity` net directional delta**, `<= 16%` equity per perp, `<= 10%` equity per order, max `3` concurrent positions, and `20`-minute per-symbol flip cooldowns.
-  - **Per-Position Stop-Loss & Early Breakeven Lock**: `-1.5%` adverse mark hard stop (30m cooldown); winning positions reaching `+0.65%` arm a `+0.18%` breakeven profit lock.
-  - **Early `MPPM(gamma=10)` UTC Daily Split Protection (`00:00 UTC`)**:
-    - Tight `-0.35%` UTC daily hard stop-loss from `dayOpenEquity` (flattens to cash until next UTC day).
-    - Early 4-tier profit-lock ratchet so green splits never turn red: `+0.18% -> lock +0.08%`, `+0.40% -> lock +0.24%`, `+0.75% -> lock +0.50%`, `+1.35% -> lock +0.98%`.
-  - **Low-Variance `min_fills >= 10` Pace Helper**: Tracks cumulative `raceFillsEstimate` (synced with `/v1/fills`); while `< 12` fills, permits compact `$1,500–$3,000` calibrated slices on ultra-tight (`<= 3 bps`) `BTC-PERP` / `ETH-PERP` / `SOL-PERP` signals.
-  - **Triple-Locked Bind Order Protection**: Never cancels or modifies any `mf1:` bind order or `BTC-USD` spot symbol; tags 100% of race orders `mf1.<commit8>.<seq>`.
-- [`src/bot.mjs`](./src/bot.mjs): Persistent live daemon with atomic `BOT_STATE_FILE` writes, close-first & hedge-first rebalancing, exponential backoff, `--dry-run`, and `--once`.
-- [`test/perps-engine.test.mjs`](./test/perps-engine.test.mjs): Unit tests covering instrument filtering, `HOLD_EXISTING` candle guard, beta/gross/net-delta caps, 20m flip cooldown, early UTC split ratchet, `-0.35%` daily stop, pace slices, and close-first tagged execution.
+  - **Conservative `MPPM(gamma=10)` Capital & Beta Caps**: `<= 0.30x` (`$30,000`) gross notional leverage, **`|longNotional - shortNotional| <= 0.20x` (`$20,000`) net directional delta**, `<= 11%` (`$11,000`) per symbol, max `3` concurrent positions, **`40m` per-symbol anti-whipsaw cooldown / flip-lock** after any close, and **`25%` relative notional deadband** (`|targetUsd - currentUsd| >= max($1,600, 0.25 * |targetUsd|)`).
+  - **Collared-Limit Execution & Adaptive HTTP 422 `volume_cap` Retry**: Uses 5-sig-fig Hyperliquid-compliant collared `limit` orders on openings (`8 bps` collar) and automatically resizes on HTTP 422 `volume_cap` (`details.max_qty * 0.88`).
+  - **Early 4-Tier UTC Split Profit-Lock Ratchet & Tight `-0.18%` Hard Stop**:
+    - Seamless `00:00:00Z` UTC split rollover (never auto-flattening healthy positions at midnight!).
+    - Early 4-tier profit-lock ratchet: `+0.14% -> lock +0.06%`, `+0.30% -> lock +0.18%`, `+0.60% -> lock +0.42%`, `+1.10% -> lock +0.80%`.
+    - Tight `-0.18%` (`-$180`) UTC daily hard stop-loss (flattens `100%` to cash until `00:00:05Z` next UTC day while triple-protecting the `mf1:` bind order).
+  - **Calibrated Fill Pacing (`window_fills < 14` Only)**: Uses `$1,500–$2,200` collared-limit slices while `window_fills < 14` (`100%` `mf1.<commit8>.<seq>` tagged); once `window_fills >= 14`, disables all `PACE` probes completely.
+- [`src/bot.mjs`](./src/bot.mjs): Persistent live daemon with atomic `BOT_STATE_FILE` writes, stale working-order cleanup, close-first & hedge-first execution, HTTP 422 `volume_cap` retry, `--dry-run`, and `--once`.
+- [`test/perps-engine.test.mjs`](./test/perps-engine.test.mjs): Unit tests covering sniper `ER >= 0.32` & EMA alignment, funding penalties, `HOLD_EXISTING`, `0.30x` gross / `0.20x` net caps, `40m` flip-lock, `25%` deadband, 5-sig-fig collared limits, `volume_cap` retry, seamless `00:00:00Z` rollover + `00:00:05Z` post-halt unlock, and `<14` fill pacing cutoff.
 
 ## Commands
 

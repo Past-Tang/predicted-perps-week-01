@@ -8,19 +8,21 @@ export const SIGNAL_DEFAULTS = {
   rsiPeriod: 14,
   volPeriod: 20,
   efficiencyPeriod: 16,
-  minEfficiencyRatio: 0.18,
-  entryThreshold: 0.45,
-  holdThreshold: 0.15,
-  paceSignalThreshold: 0.15,
+  entryEfficiencyFloor: 0.32, // v3 sniper gate: block ER < 0.32 chop entries completely
+  holdEfficiencyFloor: 0.18, // hold open aligned winners down to ER >= 0.18
+  entryThreshold: 0.42,
+  holdThreshold: 0.12,
+  paceSignalThreshold: 0.28,
   paceMaxSpreadBps: 3.0,
-  paceMajors: ['BTC-PERP.HYPERLIQUID', 'ETH-PERP.HYPERLIQUID', 'SOL-PERP.HYPERLIQUID'],
-  extremeFundingRate: 0.00015, // +0.015%/hr (+1.5 bps/hr)
-  negativeFundingBoost: -0.00005, // -0.005%/hr (-0.5 bps/hr)
+  paceMajors: ['BTC-PERP.HYPERLIQUID', 'ETH-PERP.HYPERLIQUID', 'SOL-PERP.HYPERLIQUID', 'HYPE-PERP.HYPERLIQUID'],
+  longPenaltyFundingRate: 0.000025, // > +0.0025%/hr penalizes LONG entries
+  extremeFundingRate: 0.00010, // >= +0.0100%/hr hard-blocks LONG entries
+  negativeFundingBoost: -0.000015, // negative funding boosts aligned LONG entries
   rsiOverbought: 76,
   rsiOversold: 24,
   minVol: 0.0008, // floor 8 bps per 15m bar for calm BTC/ETH sessions
-  maxBarVol: 0.040, // skip chaotic >4.0% 15m sigma spikes
-  maxSpreadBps: 6.0,
+  maxBarVol: 0.038, // skip chaotic >3.8% 15m sigma spikes
+  maxSpreadBps: 4.0, // v3 tight spread filter <= 4.0 bps
   basisTiltCapBps: 12, // mark-vs-oracle dislocation cap for mean-reversion tilt
 };
 
@@ -92,26 +94,51 @@ export function computeBreakoutZScore(candles, currentPrice, lookback = 20) {
 
 export function evaluateFundingCarry(fundingRate, trendDiff, cfg = SIGNAL_DEFAULTS) {
   // Positive funding means longs pay shorts every hour.
-  // Align carry symmetrically: short bias when funding is elevated and trend rolls over;
-  // long bias when funding is negative or neutral with upward impulse.
+  // v3 Sniper rules:
+  // 1) Penalize LONG entries whenever hourly funding > +0.0025%/hr (0.000025); hard-block LONG at >= +0.010%/hr.
+  // 2) Boost SHORT conviction on negative-momentum perps with positive funding (collect hourly carry + short alpha).
   let carryScore = 0;
+  let longPenalty = 0;
+  let shortPenalty = 0;
   let blockLong = false;
   let blockShort = false;
 
-  if (fundingRate >= cfg.extremeFundingRate) {
-    carryScore = trendDiff <= 0 ? -0.45 : -0.25;
+  const penaltyFloor = cfg.longPenaltyFundingRate ?? 0.000025;
+  const hardBlock = cfg.extremeFundingRate ?? 0.00010;
+
+  if (fundingRate >= hardBlock) {
     blockLong = true;
-  } else if (fundingRate <= -cfg.extremeFundingRate) {
-    carryScore = trendDiff >= 0 ? 0.45 : 0.25;
-    blockShort = true;
-  } else if (fundingRate <= cfg.negativeFundingBoost && trendDiff >= 0) {
-    carryScore = 0.22;
-  } else if (fundingRate >= -cfg.negativeFundingBoost && trendDiff <= 0) {
-    carryScore = -0.14;
-  } else {
-    carryScore = clamp(-fundingRate / cfg.extremeFundingRate, -1, 1) * 0.12;
+    longPenalty = -0.36;
+  } else if (fundingRate > penaltyFloor) {
+    const excess = clamp((fundingRate - penaltyFloor) / Math.max(1e-6, hardBlock - penaltyFloor), 0, 1);
+    longPenalty = -(0.16 + 0.18 * excess);
   }
-  return { carryScore, blockLong, blockShort };
+
+  if (fundingRate <= -hardBlock) {
+    blockShort = true;
+    shortPenalty = 0.36;
+  } else if (fundingRate < -penaltyFloor) {
+    const excess = clamp((-fundingRate - penaltyFloor) / Math.max(1e-6, hardBlock - penaltyFloor), 0, 1);
+    shortPenalty = 0.16 + 0.18 * excess;
+  }
+
+  if (trendDiff < 0 && fundingRate > 0) {
+    // Weak negative-momentum perp paying positive hourly funding to shorts => boost SHORT conviction!
+    const carryBoost = 0.14 + 0.20 * clamp(fundingRate / 0.00005, 0, 1);
+    carryScore = -carryBoost;
+  } else if (trendDiff > 0 && fundingRate < 0) {
+    // Strong positive-momentum perp paying negative hourly funding to longs => boost LONG conviction!
+    const carryBoost = 0.14 + 0.20 * clamp(-fundingRate / 0.00005, 0, 1);
+    carryScore = carryBoost;
+  } else if (trendDiff > 0 && fundingRate > penaltyFloor) {
+    carryScore = longPenalty;
+  } else if (trendDiff < 0 && fundingRate < -penaltyFloor) {
+    carryScore = shortPenalty;
+  } else {
+    carryScore = clamp(-fundingRate / hardBlock, -1, 1) * 0.08;
+  }
+
+  return { carryScore, longPenalty, shortPenalty, blockLong, blockShort };
 }
 
 export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAULTS) {
@@ -186,8 +213,15 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const emaSlowSeries = emaSeries(closes, cfg.slowEma);
   const fast = emaFastSeries[emaFastSeries.length - 1];
   const slow = emaSlowSeries[emaSlowSeries.length - 1];
+  const fastPrev = emaFastSeries[Math.max(0, emaFastSeries.length - 3)];
   const rawTrendDiff = (fast - slow) / slow;
   const emaSpreadVol = clamp(rawTrendDiff / (realizedVol * 1.8), -2.5, 2.5);
+
+  // Strict EMA alignment flags for sniper entries vs open-position holds.
+  const bullAligned = markPx >= fast && fast > slow && fast >= fastPrev;
+  const bearAligned = markPx <= fast && fast < slow && fast <= fastPrev;
+  const bullHoldAligned = fast >= slow * 0.9992;
+  const bearHoldAligned = fast <= slow * 1.0008;
 
   // Recent 3-bar impulse captures momentum turning points early without chasing.
   const prevClose = closes[Math.max(0, closes.length - 4)];
@@ -195,17 +229,27 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const zScore = computeBreakoutZScore(candles.slice(0, -1), markPx, cfg.volPeriod);
   const rsi = computeRsi(closes, cfg.rsiPeriod);
 
-  const { carryScore, blockLong, blockShort } = evaluateFundingCarry(funding, rawTrendDiff, cfg);
+  const { carryScore, longPenalty, shortPenalty, blockLong, blockShort } = evaluateFundingCarry(funding, rawTrendDiff, cfg);
   const basisBps = Number(snapshot?.basisBps ?? 0);
   const basisTilt = Number.isFinite(basisBps) && Math.abs(basisBps) > 3
     ? clamp(-basisBps / cfg.basisTiltCapBps, -1, 1) * 0.08
     : 0;
 
   const rawMomentum = clamp(emaSpreadVol * 0.48 + shortImpulse * 0.30 + (zScore / 3) * 0.22, -1, 1);
-  // Dampen choppy, low-efficiency signals to avoid whipsaw in sideways ranges.
-  const effMultiplier = efficiencyRatio < cfg.minEfficiencyRatio ? 0.62 : Math.min(1.12, 0.82 + 0.38 * efficiencyRatio);
+  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.32;
+  const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
+  const effMultiplier = efficiencyRatio < holdErFloor
+    ? 0.50
+    : efficiencyRatio < entryErFloor
+      ? 0.78
+      : Math.min(1.18, 0.85 + 0.42 * efficiencyRatio);
   const momentumComponent = clamp(rawMomentum * effMultiplier, -1, 1);
-  let score = clamp(momentumComponent * 0.72 + carryScore + basisTilt, -1, 1);
+  let score = clamp(momentumComponent * 0.74 + carryScore + basisTilt, -1, 1);
+  if (score > 0 && longPenalty < 0 && carryScore >= 0) {
+    score = clamp(score + longPenalty, -1, 1);
+  } else if (score < 0 && shortPenalty > 0 && carryScore <= 0) {
+    score = clamp(score + shortPenalty, -1, 1);
+  }
 
   // RSI / extension guard: avoid buying blown-out tops or shorting exhausted bottoms.
   let guardNote = '';
@@ -230,26 +274,41 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     blocked = true;
   }
 
-  const entryReady = efficiencyRatio >= cfg.minEfficiencyRatio;
+  const canEnterLong = !blocked && efficiencyRatio >= entryErFloor && bullAligned && score >= cfg.entryThreshold;
+  const canEnterShort = !blocked && efficiencyRatio >= entryErFloor && bearAligned && score <= -cfg.entryThreshold;
+
   let desiredSide = 0;
   if (currentSide > 0) {
-    desiredSide = score > cfg.holdThreshold ? 1 : (entryReady && score <= -cfg.entryThreshold ? -1 : 0);
+    const keepLong = efficiencyRatio >= holdErFloor && bullHoldAligned && score >= cfg.holdThreshold;
+    desiredSide = keepLong ? 1 : (canEnterShort ? -1 : 0);
   } else if (currentSide < 0) {
-    desiredSide = score < -cfg.holdThreshold ? -1 : (entryReady && score >= cfg.entryThreshold ? 1 : 0);
-  } else if (entryReady && score >= cfg.entryThreshold) {
+    const keepShort = efficiencyRatio >= holdErFloor && bearHoldAligned && score <= -cfg.holdThreshold;
+    desiredSide = keepShort ? -1 : (canEnterLong ? 1 : 0);
+  } else if (canEnterLong) {
     desiredSide = 1;
-  } else if (entryReady && score <= -cfg.entryThreshold) {
+  } else if (canEnterShort) {
     desiredSide = -1;
   }
 
   const isPaceMajor = cfg.paceMajors.includes(snapshot?.symbol ?? '');
   const tightSpread = spreadBps === null || spreadBps <= cfg.paceMaxSpreadBps;
-  const paceEligible = !blocked && isPaceMajor && tightSpread && Math.abs(score) >= cfg.paceSignalThreshold;
+  const paceAligned = (score > 0 && bullAligned && funding <= cfg.longPenaltyFundingRate)
+    || (score < 0 && bearAligned && funding >= -cfg.longPenaltyFundingRate);
+  const paceEligible = !blocked
+    && isPaceMajor
+    && tightSpread
+    && efficiencyRatio >= entryErFloor
+    && paceAligned
+    && Math.abs(score) >= cfg.paceSignalThreshold;
 
   return {
     ...baseResult,
     realizedVol,
     efficiencyRatio,
+    bullAligned,
+    bearAligned,
+    bullHoldAligned,
+    bearHoldAligned,
     emaSpreadVol,
     zScore,
     rsi,
@@ -260,28 +319,27 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     desiredSide,
     holdExisting: false,
     paceEligible,
-    reason: desiredSide > 0 ? `long_conviction${guardNote}` : desiredSide < 0 ? `short_conviction${guardNote}` : `flat${guardNote}`,
+    reason: desiredSide > 0 ? `long_sniper${guardNote}` : desiredSide < 0 ? `short_sniper${guardNote}` : `flat${guardNote}`,
   };
 }
 
 /**
  * Cross-sectional relative-momentum + funding-carry pairing adjustment:
- * Centers common crypto beta across scored instruments so strongest relative LONG and
- * weakest positive-funding SHORT pair cleanly instead of stacking 100% one-way beta.
+ * Centers common crypto beta across scored instruments while preserving strict ER>=0.32 & EMA alignment gates.
  */
 export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new Map(), cfg = SIGNAL_DEFAULTS) {
   const active = signals.filter((s) => !s.holdExisting && s.reason !== 'insufficient_candles' && !String(s.reason).startsWith('wide_spread'));
   if (active.length < 3) return signals;
 
+  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.32;
+  const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
   const meanScore = active.reduce((acc, s) => acc + s.score, 0) / active.length;
   const adjusted = signals.map((sig) => {
     if (sig.holdExisting || !active.includes(sig)) return sig;
-    // Partial market-beta centering (30% de-meaning) preserves absolute conviction while curbing 4-way herd beta.
-    const centered = clamp(sig.score - 0.30 * meanScore, -1, 1);
+    const centered = clamp(sig.score - 0.25 * meanScore, -1, 1);
     return { ...sig, centeredScore: centered };
   });
 
-  // Identify #1 relative LONG and #1 relative SHORT candidates for spread-pair bonus when dispersed.
   const ranked = adjusted.filter((s) => typeof s.centeredScore === 'number').sort((a, b) => b.centeredScore - a.centeredScore);
   const topLong = ranked[0];
   const topShort = ranked[ranked.length - 1];
@@ -291,33 +349,44 @@ export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new 
     if (typeof sig.centeredScore !== 'number') return sig;
     let finalScore = sig.centeredScore;
     let pairTag = '';
-    if (dispersion >= 0.42) {
-      if (sig.symbol === topLong.symbol && sig.funding <= cfg.extremeFundingRate * 0.6 && sig.rsi < cfg.rsiOverbought) {
-        finalScore = clamp(finalScore + 0.06, -1, 1);
+    if (dispersion >= 0.44) {
+      if (sig.symbol === topLong.symbol && sig.bullAligned && sig.funding <= cfg.longPenaltyFundingRate && sig.rsi < cfg.rsiOverbought) {
+        finalScore = clamp(finalScore + 0.05, -1, 1);
         pairTag = '_rel_top_long';
-      } else if (sig.symbol === topShort.symbol && sig.funding >= 0 && sig.rsi > cfg.rsiOversold) {
-        finalScore = clamp(finalScore - 0.06, -1, 1);
+      } else if (sig.symbol === topShort.symbol && sig.bearAligned && sig.funding >= 0 && sig.rsi > cfg.rsiOversold) {
+        finalScore = clamp(finalScore - 0.05, -1, 1);
         pairTag = '_rel_top_short';
       }
     }
 
     const currentSide = Number(currentSidesBySymbol.get(sig.symbol) ?? 0);
-    const entryReady = sig.efficiencyRatio >= cfg.minEfficiencyRatio;
     const guardBlocked = String(sig.reason).includes('_guard') || String(sig.reason).includes('_block_');
+    const canEnterLong = !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bullAligned) && finalScore >= cfg.entryThreshold;
+    const canEnterShort = !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bearAligned) && finalScore <= -cfg.entryThreshold;
+
     let desiredSide = 0;
     if (currentSide > 0) {
-      desiredSide = finalScore > cfg.holdThreshold ? 1 : (!guardBlocked && entryReady && finalScore <= -cfg.entryThreshold ? -1 : 0);
+      const keepLong = sig.efficiencyRatio >= holdErFloor && (sig.bullHoldAligned !== false) && finalScore >= cfg.holdThreshold;
+      desiredSide = keepLong ? 1 : (canEnterShort ? -1 : 0);
     } else if (currentSide < 0) {
-      desiredSide = finalScore < -cfg.holdThreshold ? -1 : (!guardBlocked && entryReady && finalScore >= cfg.entryThreshold ? 1 : 0);
-    } else if (!guardBlocked && entryReady && finalScore >= cfg.entryThreshold) {
+      const keepShort = sig.efficiencyRatio >= holdErFloor && (sig.bearHoldAligned !== false) && finalScore <= -cfg.holdThreshold;
+      desiredSide = keepShort ? -1 : (canEnterLong ? 1 : 0);
+    } else if (canEnterLong) {
       desiredSide = 1;
-    } else if (!guardBlocked && entryReady && finalScore <= -cfg.entryThreshold) {
+    } else if (canEnterShort) {
       desiredSide = -1;
     }
 
     const isPaceMajor = cfg.paceMajors.includes(sig.symbol);
     const tightSpread = sig.spreadBps === null || sig.spreadBps <= cfg.paceMaxSpreadBps;
-    const paceEligible = !guardBlocked && isPaceMajor && tightSpread && Math.abs(finalScore) >= cfg.paceSignalThreshold;
+    const paceAligned = (finalScore > 0 && Boolean(sig.bullAligned) && sig.funding <= cfg.longPenaltyFundingRate)
+      || (finalScore < 0 && Boolean(sig.bearAligned) && sig.funding >= -cfg.longPenaltyFundingRate);
+    const paceEligible = !guardBlocked
+      && isPaceMajor
+      && tightSpread
+      && sig.efficiencyRatio >= entryErFloor
+      && paceAligned
+      && Math.abs(finalScore) >= cfg.paceSignalThreshold;
 
     return {
       ...sig,
@@ -325,9 +394,9 @@ export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new 
       desiredSide,
       paceEligible,
       reason: desiredSide > 0
-        ? `long_conviction${pairTag}`
+        ? `long_sniper${pairTag}`
         : desiredSide < 0
-          ? `short_conviction${pairTag}`
+          ? `short_sniper${pairTag}`
           : sig.reason,
     };
   });
