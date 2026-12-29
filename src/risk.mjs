@@ -15,18 +15,20 @@ export const RISK_DEFAULTS = {
   limitCollarBps: 8, // 8 bps marketable collared-limit buffer on entries/slices
   targetBarVol: 0.0026, // 26 bps per 15m bar reference volatility
   perPositionStopPct: 0.011, // -1.1% adverse mark move closes single perp (<= 0.12% equity impact)
-  breakevenArmPct: 0.0048, // once unrealized >= +0.48%, arm profit-protect stop
-  breakevenLockPct: 0.0015, // lock +0.15% gain on armed winners
+  breakevenArmPct: 0.0075, // once unrealized >= +0.75%, arm +0.20% profit-protect floor
+  breakevenLockPct: 0.0020, // initial +0.20% breakeven lock with 55 bps trend breathing room
+  positionTrailArmPct: 0.014, // once unrealized >= +1.40%, trail uncapped at peakPnlPct - 0.65%
+  positionTrailDrawbackPct: 0.0065,
   flipCooldownMs: 40 * 60 * 1000, // 40m per-symbol anti-whipsaw flip-lock after ANY close
   stopCooldownMs: 40 * 60 * 1000, // 40m cooldown after per-position stop
   dailyStopLossPct: -0.0018, // -0.18% (-$180) UTC daily split hard stop
   postHaltUnlockDelayMs: 5_000, // wait until 00:00:05Z next UTC day after a halted split
-  profitLockTiers: [
-    { peakPct: 0.0110, lockPct: 0.0080 },
-    { peakPct: 0.0060, lockPct: 0.0042 },
-    { peakPct: 0.0030, lockPct: 0.0018 },
-    { peakPct: 0.0014, lockPct: 0.0006 },
-  ],
+  initialLockArmPct: 0.0018, // +0.18% daily peak arms +0.08% initial pullback floor
+  initialLockFloorPct: 0.0008,
+  trailingArmPct: 0.0032, // >= +0.32% daily peak arms uncapped HWM trail (dayPeakReturn - 0.12%)
+  trailingDrawbackPct: 0.0012,
+  subParGuardLowUsd: 99_960, // suppress sub-par Tier-1 lock in [$99,960, $100,035) unless peak >= +0.32%
+  subParGuardHighUsd: 100_035,
   paceTargetFills: 14, // disable all PACE probes completely once window_fills >= 14
   paceSliceUsd: 1850, // calibrated $1,500-$2,200 collared-limit slice
   paceMinUsd: 1500,
@@ -74,9 +76,31 @@ export function createInitialState(equity, nowMs = Date.now()) {
 }
 
 /**
+ * Computes the uncapped dynamic High-Water-Mark trailing profit-lock floor for a UTC split:
+ * - Below +0.18% peak: null (no lock armed; let breakout develop)
+ * - [+0.18%, +0.32%) peak: +0.08% floor
+ * - >= +0.32% peak: continuous uncapped `dayPeakReturn - 0.12%` (+0.50% -> +0.38%, +1.00% -> +0.88%, +1.60% -> +1.48%)
+ */
+export function computeDynamicProfitLockFloor(peakReturnPct, cfg = RISK_DEFAULTS) {
+  if (!(Number.isFinite(peakReturnPct))) return null;
+  const trailArm = cfg.trailingArmPct ?? 0.0032;
+  const trailDrawback = cfg.trailingDrawbackPct ?? 0.0012;
+  const initArm = cfg.initialLockArmPct ?? 0.0018;
+  const initFloor = cfg.initialLockFloorPct ?? 0.0008;
+
+  if (peakReturnPct >= trailArm) {
+    return Math.max(initFloor, peakReturnPct - trailDrawback);
+  }
+  if (peakReturnPct >= initArm) {
+    return initFloor;
+  }
+  return null;
+}
+
+/**
  * Seamless 00:00:00Z UTC split rollover (never auto-flattening healthy positions at midnight!),
- * early 4-tier profit-lock ratchet (+0.14/+0.30/+0.60/+1.10%), and -0.18% daily hard stop.
- * If the previous day halted to cash, waits until 00:00:05Z before unlocking new entries.
+ * uncapped dynamic HWM trailing profit-lock ratchet, sub-par lock guard ($99,960..$100,035),
+ * and -0.18% daily hard stop.
  */
 export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = RISK_DEFAULTS) {
   const day = utcDayKey(nowMs);
@@ -107,23 +131,27 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
   const dayReturnPct = (equity - next.dayOpenEquity) / next.dayOpenEquity;
   const peakReturnPct = (next.dayPeakEquity - next.dayOpenEquity) / next.dayOpenEquity;
 
-  // Check highest reached profit-lock tier (ratchet only moves upward).
-  for (const tier of cfg.profitLockTiers) {
-    if (peakReturnPct >= tier.peakPct) {
-      if (next.dayLockedFloorPct === null || tier.lockPct > next.dayLockedFloorPct) {
-        next.dayLockedFloorPct = tier.lockPct;
-      }
-      break;
-    }
+  // Monotonic dynamic HWM trailing profit-lock floor.
+  const candidateFloor = computeDynamicProfitLockFloor(peakReturnPct, cfg);
+  if (candidateFloor !== null && (next.dayLockedFloorPct === null || candidateFloor > next.dayLockedFloorPct)) {
+    next.dayLockedFloorPct = candidateFloor;
   }
+
+  const lowPar = cfg.subParGuardLowUsd ?? 99_960;
+  const highPar = cfg.subParGuardHighUsd ?? 100_035;
+  const trailArm = cfg.trailingArmPct ?? 0.0032;
+  // Sub-par lock guard: when current equity sits in [$99,960, $100,035), only lock on pullback
+  // if equity >= $100,035 OR dayPeakReturn >= +0.32%, avoiding halting -$15 shy of $100k par.
+  const inSubParBand = equity >= lowPar && equity < highPar;
+  const subParGuardActive = inSubParBand && peakReturnPct < trailArm;
 
   if (!next.dayHalted) {
     if (dayReturnPct <= cfg.dailyStopLossPct) {
       next.dayHalted = true;
       next.dayHaltReason = `daily_stop_loss_${(dayReturnPct * 100).toFixed(3)}pct`;
-    } else if (next.dayLockedFloorPct !== null && dayReturnPct <= next.dayLockedFloorPct) {
+    } else if (next.dayLockedFloorPct !== null && dayReturnPct <= next.dayLockedFloorPct && !subParGuardActive) {
       next.dayHalted = true;
-      next.dayHaltReason = `profit_lock_hit_${(dayReturnPct * 100).toFixed(3)}pct_floor_${(next.dayLockedFloorPct * 100).toFixed(2)}pct`;
+      next.dayHaltReason = `hwm_profit_lock_${(dayReturnPct * 100).toFixed(3)}pct_floor_${(next.dayLockedFloorPct * 100).toFixed(2)}pct`;
     }
   }
 
@@ -133,6 +161,7 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
     dayReturnPct,
     peakReturnPct,
     lockedFloorPct: next.dayLockedFloorPct,
+    subParGuardActive,
     halted: next.dayHalted,
     awaitingMidnightUnlock,
     haltReason: next.dayHaltReason,
@@ -292,7 +321,8 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
 
     if (desiredSide !== 0) {
       const volScale = Math.min(1.20, Math.max(0.45, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
-      const convictionScale = Math.min(1, Math.max(0.60, Math.abs(sig.score)));
+      const erBoost = (sig.efficiencyRatio ?? 0) >= 0.45 ? 1.08 : 1.0;
+      const convictionScale = Math.min(1, Math.max(0.65, Math.abs(sig.score) * erBoost));
       const absFrac = Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale);
       const desiredUsd = desiredSide * absFrac * equity;
       freshConviction.push({ sig, desiredUsd });
@@ -341,7 +371,7 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
   return enforceGrossAndNetCaps(targets, equity, cfg);
 }
 
-/** Check per-position hard stop-loss and armed breakeven profit lock for long or short perp. */
+/** Check per-position hard stop-loss and uncapped trailing profit lock for long or short perp. */
 export function evaluatePositionStop(pos, markPx, entryMeta = null, cfg = RISK_DEFAULTS) {
   if (!pos || !(pos.qty !== 0) || !(pos.avgCost > 0) || !(markPx > 0)) {
     return { stopped: false, reason: null, peakPnlPct: 0, pnlPct: 0 };
@@ -354,7 +384,14 @@ export function evaluatePositionStop(pos, markPx, entryMeta = null, cfg = RISK_D
   if (pnlPct <= -cfg.perPositionStopPct) {
     return { stopped: true, reason: 'position_stop_loss', peakPnlPct, pnlPct };
   }
-  if (peakPnlPct >= cfg.breakevenArmPct && pnlPct <= cfg.breakevenLockPct) {
+  const trailArm = cfg.positionTrailArmPct ?? 0.014;
+  const trailDrawback = cfg.positionTrailDrawbackPct ?? 0.0065;
+  if (peakPnlPct >= trailArm) {
+    const dynamicPosFloor = Math.max(cfg.breakevenLockPct, peakPnlPct - trailDrawback);
+    if (pnlPct <= dynamicPosFloor) {
+      return { stopped: true, reason: 'position_hwm_trail_lock', peakPnlPct, pnlPct };
+    }
+  } else if (peakPnlPct >= cfg.breakevenArmPct && pnlPct <= cfg.breakevenLockPct) {
     return { stopped: true, reason: 'position_breakeven_lock', peakPnlPct, pnlPct };
   }
   return { stopped: false, reason: null, peakPnlPct, pnlPct };

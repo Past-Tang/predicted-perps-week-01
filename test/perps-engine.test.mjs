@@ -16,6 +16,7 @@ import {
   evaluateFundingCarry,
 } from '../src/signals.mjs';
 import {
+  computeDynamicProfitLockFloor,
   createInitialState,
   countSignificantFigures,
   enforceGrossAndNetCaps,
@@ -216,15 +217,23 @@ test('HOLD_EXISTING preserves open position on transient insufficient_candles wh
   assert.equal(planStop.orders[0].reason, 'position_stop_loss');
 });
 
-test('arms trailing breakeven lock (+0.48% -> +0.15%) and enforces -1.1% per-position stop-loss', () => {
+test('arms per-position breakeven (+0.75% -> +0.20%), uncapped HWM trail (>=+1.40% -> peak-0.65%), and -1.1% hard stop', () => {
   const longPos = { symbol: 'ETH-PERP.HYPERLIQUID', qty: 1, avgCost: 2000 };
-  const armed = evaluatePositionStop(longPos, 2011, { side: 1, peakPnlPct: 0.002 });
+  // +0.80% peak arms +0.20% initial breakeven lock without prematurely choking at +0.50%.
+  const armed = evaluatePositionStop(longPos, 2016, { side: 1, peakPnlPct: 0.002 });
   assert.equal(armed.stopped, false);
-  assert.ok(armed.peakPnlPct >= 0.0048);
+  assert.ok(armed.peakPnlPct >= 0.0075);
 
-  const lockHit = evaluatePositionStop(longPos, 2002.5, { side: 1, peakPnlPct: armed.peakPnlPct });
+  const lockHit = evaluatePositionStop(longPos, 2003.5, { side: 1, peakPnlPct: armed.peakPnlPct });
   assert.equal(lockHit.stopped, true);
   assert.equal(lockHit.reason, 'position_breakeven_lock');
+
+  // Uncapped per-position HWM trail: +3.00% peak trails at +2.35% (2000 * 1.0235 = 2047).
+  const runnerHold = evaluatePositionStop(longPos, 2052, { side: 1, peakPnlPct: 0.03 });
+  assert.equal(runnerHold.stopped, false);
+  const runnerLocked = evaluatePositionStop(longPos, 2046, { side: 1, peakPnlPct: 0.03 });
+  assert.equal(runnerLocked.stopped, true);
+  assert.equal(runnerLocked.reason, 'position_hwm_trail_lock');
 
   const shortPos = { symbol: 'BTC-PERP.HYPERLIQUID', qty: -0.2, avgCost: 50_000 };
   const hardStop = evaluatePositionStop(shortPos, 50_600, null);
@@ -232,39 +241,60 @@ test('arms trailing breakeven lock (+0.48% -> +0.15%) and enforces -1.1% per-pos
   assert.equal(hardStop.reason, 'position_stop_loss');
 });
 
-test('enforces UTC daily -0.18% hard stop, early 4-tier ratchet (+0.14% -> +0.06%), seamless 00:00:00Z rollover, and 00:00:05Z post-halt unlock', () => {
+test('enforces uncapped dynamic HWM trailing ratchet (peak-0.12%), sub-par lock guard ($99,960..$100,035), -0.18% hard stop, and 00:00Z rollover', () => {
+  // Verify exact dynamic floor anchors: <+0.18% -> null, +0.18% -> +0.08%, +0.32% -> +0.20%, +0.50% -> +0.38%, +1.00% -> +0.88%, +1.60% -> +1.48%.
+  assert.equal(computeDynamicProfitLockFloor(0.0015), null);
+  assert.equal(computeDynamicProfitLockFloor(0.0018), 0.0008);
+  assert.equal(computeDynamicProfitLockFloor(0.0028), 0.0008);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0032) - 0.0020) < 1e-9);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0050) - 0.0038) < 1e-9);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0100) - 0.0088) < 1e-9);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0160) - 0.0148) < 1e-9);
+
   const t0 = Date.parse('2026-12-29T14:00:00Z');
   const state = createInitialState(100_000, t0);
 
   // Seamless 00:00:00Z rollover on an unhalted day NEVER halts or flattens healthy positions!
   const midUnHalted = Date.parse('2026-12-30T00:00:01Z');
-  let res = updateDailySplitState(state, 100_090, midUnHalted);
+  let res = updateDailySplitState(state, 99_900, midUnHalted);
   assert.equal(res.halted, false);
   assert.equal(res.awaitingMidnightUnlock, false);
-  assert.equal(res.state.dayOpenEquity, 100_090);
+  assert.equal(res.state.dayOpenEquity, 99_900);
 
-  // Hit +0.15% peak ($100,240.14 -> locks Tier 1 +0.06%), pull back to +0.05% -> flatten and halt green split!
-  res = updateDailySplitState(res.state, 100_245, midUnHalted + 60_000);
+  // Sub-par lock guard: dayOpen = $99,900, peak hits $100,090 (+0.190% >= +0.18%, < +0.32%),
+  // then pulls back to $99,975 (+0.075% <= +0.08% floor, inside [$99,960, $100,035) sub-par band).
+  // Must NOT halt -$25 shy of $100,000 par!
+  res = updateDailySplitState(res.state, 100_090, midUnHalted + 30_000);
   assert.equal(res.halted, false);
-  assert.equal(res.lockedFloorPct, 0.0006);
+  assert.equal(res.lockedFloorPct, 0.0008);
 
-  res = updateDailySplitState(res.state, 100_140, midUnHalted + 120_000);
+  res = updateDailySplitState(res.state, 99_975, midUnHalted + 60_000);
+  assert.equal(res.subParGuardActive, true);
+  assert.equal(res.halted, false);
+
+  // Now trend breaks out to +1.00% ($99,900 * 1.01 = $100,899) -> never halts while rising, arms +0.88% HWM floor!
+  res = updateDailySplitState(res.state, 100_899, midUnHalted + 120_000);
+  assert.equal(res.halted, false);
+  assert.ok(Math.abs(res.lockedFloorPct - 0.0088) < 1e-6);
+
+  // Pullback to +0.87% ($99,900 * 1.0087 = $100,769.13) banks 87%+ of breakout into cash!
+  res = updateDailySplitState(res.state, 100_769.13, midUnHalted + 180_000);
   assert.equal(res.halted, true);
-  assert.match(res.haltReason, /profit_lock_hit/);
+  assert.match(res.haltReason, /hwm_profit_lock/);
 
   // At 00:00:02Z next UTC day after a halted split, awaitingMidnightUnlock is true until 00:00:05Z!
   const nextMidnight2s = Date.parse('2026-12-31T00:00:02Z');
-  res = updateDailySplitState(res.state, 100_140, nextMidnight2s);
+  res = updateDailySplitState(res.state, 100_769.13, nextMidnight2s);
   assert.equal(res.halted, false);
   assert.equal(res.awaitingMidnightUnlock, true);
 
   const nextMidnight6s = Date.parse('2026-12-31T00:00:06Z');
-  res = updateDailySplitState(res.state, 100_140, nextMidnight6s);
+  res = updateDailySplitState(res.state, 100_769.13, nextMidnight6s);
   assert.equal(res.awaitingMidnightUnlock, false);
   assert.equal(res.lockedFloorPct, null);
 
-  // Hard daily stop-loss at -0.18% ($100,140 * (1 - 0.00185) = $99,954.74).
-  res = updateDailySplitState(res.state, 99_950, nextMidnight6s + 10_000);
+  // Hard daily stop-loss at -0.18% ($100,769.13 * (1 - 0.0019) = $100,577.67).
+  res = updateDailySplitState(res.state, 100_577, nextMidnight6s + 10_000);
   assert.equal(res.halted, true);
   assert.match(res.haltReason, /daily_stop_loss/);
 });

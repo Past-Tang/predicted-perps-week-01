@@ -1,5 +1,5 @@
 // Live crypto perpetuals daemon for predicted-perps-week-01 (Node 22+, stdlib only).
-// Runs symmetric Long/Short funding-carry + vol-normalized momentum with MPPM(gamma=10) risk guards.
+// v3.1 Barbell Podium Attacker: ER>=0.32 sniper entries + uncapped dynamic HWM trailing profit-lock ratchet.
 //
 // Usage:
 //   Dry run (0 orders sent): node src/bot.mjs --dry-run
@@ -211,7 +211,9 @@ export async function runCycle(cfg, runtimeState) {
     netOpenUsd += signedUsd;
   }
 
-  const floorText = split.lockedFloorPct === null ? 'none' : `${(split.lockedFloorPct * 100).toFixed(2)}%`;
+  const floorText = split.lockedFloorPct === null
+    ? 'none'
+    : `${(split.lockedFloorPct * 100).toFixed(2)}%${split.subParGuardActive ? '(subParGuard)' : ''}`;
   console.log(
     `[${new Date(nowMs).toISOString()}] equity=$${equity.toFixed(2)} dayRet=${(split.dayReturnPct * 100).toFixed(3)}% ` +
     `peak=${(split.peakReturnPct * 100).toFixed(3)}% lockFloor=${floorText} halted=${split.halted} ` +
@@ -320,7 +322,7 @@ async function main() {
   const cfg = { baseUrl, apiKey, commit8, dryRun, pollSec, maxPerps, symbolFilter, stateFile };
 
   console.log(
-    `Starting Aegis Sniper Perps v3 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
+    `Starting Aegis Sniper Perps v3.1 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
     `pollSec=${pollSec}, maxPerps=${maxPerps}, once=${once || dryRun})`,
   );
 
