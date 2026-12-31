@@ -8,23 +8,74 @@ export const SIGNAL_DEFAULTS = {
   rsiPeriod: 14,
   volPeriod: 20,
   efficiencyPeriod: 16,
-  entryEfficiencyFloor: 0.32, // v3 sniper gate: block ER < 0.32 chop entries completely
-  holdEfficiencyFloor: 0.18, // hold open aligned winners down to ER >= 0.18
-  entryThreshold: 0.42,
-  holdThreshold: 0.12,
-  paceSignalThreshold: 0.28,
+  entryEfficiencyFloor: 0.36, // v4.0 high-conviction multi-horizon breakout gate: ER >= 0.36
+  holdEfficiencyFloor: 0.18, // hold open aligned runners through normal consolidations
+  entryThreshold: 0.38,
+  holdThreshold: 0.08,
+  paceSignalThreshold: 0.30,
   paceMaxSpreadBps: 3.0,
   paceMajors: ['BTC-PERP.HYPERLIQUID', 'ETH-PERP.HYPERLIQUID', 'SOL-PERP.HYPERLIQUID', 'HYPE-PERP.HYPERLIQUID'],
-  longPenaltyFundingRate: 0.000025, // > +0.0025%/hr penalizes LONG entries
-  extremeFundingRate: 0.00010, // >= +0.0100%/hr hard-blocks LONG entries
+  longPenaltyFundingRate: 0.000030, // > +0.0030%/hr penalizes LONG entries
+  extremeFundingRate: 0.000080, // >= +0.0080%/hr hard-blocks hostile-funding entries
   negativeFundingBoost: -0.000015, // negative funding boosts aligned LONG entries
-  rsiOverbought: 76,
-  rsiOversold: 24,
-  minVol: 0.0008, // floor 8 bps per 15m bar for calm BTC/ETH sessions
-  maxBarVol: 0.038, // skip chaotic >3.8% 15m sigma spikes
-  maxSpreadBps: 4.0, // v3 tight spread filter <= 4.0 bps
-  basisTiltCapBps: 12, // mark-vs-oracle dislocation cap for mean-reversion tilt
+  rsiOverbought: 80, // allow strong breakouts up to RSI 80 before blocking fresh chase
+  rsiOversold: 20,
+  minVol: 0.0008, // floor 8 bps per 15m bar
+  maxBarVol: 0.042, // skip chaotic >4.2% 15m sigma spikes
+  maxSpreadBps: 4.5, // tight spread filter <= 4.5 bps across top liquid Hyperliquid perps
+  basisTiltCapBps: 14,
 };
+
+/**
+ * Aggregates 15m closes from the newest bar backwards into exact k-bar closes (k=4 -> 1h, k=16 -> 4h)
+ * so multi-horizon 15m + 1h + 4h alignment is computed with zero extra API calls or bar-close lag.
+ */
+export function aggregateHorizonCloses(closes15m, groupBars) {
+  if (!Array.isArray(closes15m) || closes15m.length === 0 || groupBars <= 1) return closes15m ?? [];
+  const bucketCloses = [];
+  for (let idx = closes15m.length - 1; idx >= 0; idx -= groupBars) {
+    bucketCloses.push(closes15m[idx]);
+  }
+  bucketCloses.reverse();
+  return bucketCloses;
+}
+
+export function computeMultiHorizonAlignment(closes15m, markPx) {
+  const n15 = closes15m.length;
+  if (n15 < 16 || !(markPx > 0)) {
+    return { bull1h: false, bear1h: false, bull4h: false, bear4h: false };
+  }
+
+  // 1h horizon (4 x 15m bars)
+  const closes1h = aggregateHorizonCloses(closes15m, 4);
+  const emaFast1h = emaSeries(closes1h, Math.min(6, closes1h.length));
+  const emaSlow1h = emaSeries(closes1h, Math.min(18, closes1h.length));
+  const f1h = emaFast1h[emaFast1h.length - 1];
+  const s1h = emaSlow1h[emaSlow1h.length - 1];
+  const prev1h = closes1h[Math.max(0, closes1h.length - 4)];
+  const bull1h = markPx >= f1h * 0.999 && f1h >= s1h * 0.9995 && markPx >= prev1h;
+  const bear1h = markPx <= f1h * 1.001 && f1h <= s1h * 1.0005 && markPx <= prev1h;
+
+  // 4h horizon (16 x 15m bars; falls back cleanly on compact 36..63 bar fixtures)
+  const closes4h = aggregateHorizonCloses(closes15m, 16);
+  let bull4h;
+  let bear4h;
+  if (closes4h.length >= 4) {
+    const emaFast4h = emaSeries(closes4h, Math.min(3, closes4h.length));
+    const emaSlow4h = emaSeries(closes4h, Math.min(7, closes4h.length));
+    const f4h = emaFast4h[emaFast4h.length - 1];
+    const s4h = emaSlow4h[emaSlow4h.length - 1];
+    const anchor4h = closes4h[Math.max(0, closes4h.length - 3)];
+    bull4h = f4h >= s4h * 0.9985 && markPx >= anchor4h * 0.999;
+    bear4h = f4h <= s4h * 1.0015 && markPx <= anchor4h * 1.001;
+  } else {
+    const anchor = closes15m[0];
+    bull4h = markPx >= anchor;
+    bear4h = markPx <= anchor;
+  }
+
+  return { bull1h, bear1h, bull4h, bear4h };
+}
 
 export function computeTrendEfficiency(closes, period = 16) {
   if (!Array.isArray(closes) || closes.length < 3) return 0;
@@ -217,11 +268,14 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const rawTrendDiff = (fast - slow) / slow;
   const emaSpreadVol = clamp(rawTrendDiff / (realizedVol * 1.8), -2.5, 2.5);
 
-  // Strict EMA alignment flags for sniper entries vs open-position holds.
-  const bullAligned = markPx >= fast && fast > slow && fast >= fastPrev;
-  const bearAligned = markPx <= fast && fast < slow && fast <= fastPrev;
-  const bullHoldAligned = fast >= slow * 0.9992;
-  const bearHoldAligned = fast <= slow * 1.0008;
+  // Strict 15m + 1h + 4h multi-horizon alignment for v4.0 high-conviction entries & runner holds.
+  const bull15m = markPx >= fast && fast > slow && fast >= fastPrev;
+  const bear15m = markPx <= fast && fast < slow && fast <= fastPrev;
+  const { bull1h, bear1h, bull4h, bear4h } = computeMultiHorizonAlignment(closes, markPx);
+  const bullAligned = bull15m && bull1h && bull4h;
+  const bearAligned = bear15m && bear1h && bear4h;
+  const bullHoldAligned = fast >= slow * 0.9985 || (bull1h && bull4h);
+  const bearHoldAligned = fast <= slow * 1.0015 || (bear1h && bear4h);
 
   // Recent 3-bar impulse captures momentum turning points early without chasing.
   const prevClose = closes[Math.max(0, closes.length - 4)];
@@ -234,17 +288,19 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const basisTilt = Number.isFinite(basisBps) && Math.abs(basisBps) > 3
     ? clamp(-basisBps / cfg.basisTiltCapBps, -1, 1) * 0.08
     : 0;
+  const bookSkewBps = Number(snapshot?.bookSkewBps ?? 0);
+  const bookTilt = Number.isFinite(bookSkewBps) ? clamp(bookSkewBps / 2.5, -1, 1) * 0.06 : 0;
 
   const rawMomentum = clamp(emaSpreadVol * 0.48 + shortImpulse * 0.30 + (zScore / 3) * 0.22, -1, 1);
-  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.32;
+  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.36;
   const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
   const effMultiplier = efficiencyRatio < holdErFloor
     ? 0.50
     : efficiencyRatio < entryErFloor
       ? 0.78
-      : Math.min(1.18, 0.85 + 0.42 * efficiencyRatio);
+      : Math.min(1.22, 0.86 + 0.45 * efficiencyRatio);
   const momentumComponent = clamp(rawMomentum * effMultiplier, -1, 1);
-  let score = clamp(momentumComponent * 0.74 + carryScore + basisTilt, -1, 1);
+  let score = clamp(momentumComponent * 0.74 + carryScore + basisTilt + bookTilt, -1, 1);
   if (score > 0 && longPenalty < 0 && carryScore >= 0) {
     score = clamp(score + longPenalty, -1, 1);
   } else if (score < 0 && shortPenalty > 0 && carryScore <= 0) {
@@ -305,6 +361,12 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     ...baseResult,
     realizedVol,
     efficiencyRatio,
+    bull15m,
+    bear15m,
+    bull1h,
+    bear1h,
+    bull4h,
+    bear4h,
     bullAligned,
     bearAligned,
     bullHoldAligned,
@@ -319,44 +381,35 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     desiredSide,
     holdExisting: false,
     paceEligible,
-    reason: desiredSide > 0 ? `long_sniper${guardNote}` : desiredSide < 0 ? `short_sniper${guardNote}` : `flat${guardNote}`,
+    reason: desiredSide > 0 ? `long_mhf_breakout${guardNote}` : desiredSide < 0 ? `short_mhf_breakout${guardNote}` : `flat${guardNote}`,
   };
 }
 
 /**
- * Cross-sectional relative-momentum + funding-carry pairing adjustment:
- * Centers common crypto beta across scored instruments while preserving strict ER>=0.32 & EMA alignment gates.
+ * Cross-sectional leader ranking for v4.0:
+ * Preserves full multi-horizon directional breakout conviction (no beta subtraction on aligned waves!)
+ * while awarding a top-leader bonus to the #1 highest-conviction relative LONG / SHORT leaders.
  */
 export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new Map(), cfg = SIGNAL_DEFAULTS) {
   const active = signals.filter((s) => !s.holdExisting && s.reason !== 'insufficient_candles' && !String(s.reason).startsWith('wide_spread'));
-  if (active.length < 3) return signals;
+  if (active.length < 2) return signals;
 
-  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.32;
+  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.36;
   const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
-  const meanScore = active.reduce((acc, s) => acc + s.score, 0) / active.length;
-  const adjusted = signals.map((sig) => {
+  const sortedByScore = [...active].sort((a, b) => b.score - a.score);
+  const topLong = sortedByScore[0];
+  const topShort = sortedByScore[sortedByScore.length - 1];
+
+  return signals.map((sig) => {
     if (sig.holdExisting || !active.includes(sig)) return sig;
-    const centered = clamp(sig.score - 0.25 * meanScore, -1, 1);
-    return { ...sig, centeredScore: centered };
-  });
-
-  const ranked = adjusted.filter((s) => typeof s.centeredScore === 'number').sort((a, b) => b.centeredScore - a.centeredScore);
-  const topLong = ranked[0];
-  const topShort = ranked[ranked.length - 1];
-  const dispersion = topLong && topShort ? topLong.centeredScore - topShort.centeredScore : 0;
-
-  return adjusted.map((sig) => {
-    if (typeof sig.centeredScore !== 'number') return sig;
-    let finalScore = sig.centeredScore;
+    let finalScore = sig.score;
     let pairTag = '';
-    if (dispersion >= 0.44) {
-      if (sig.symbol === topLong.symbol && sig.bullAligned && sig.funding <= cfg.longPenaltyFundingRate && sig.rsi < cfg.rsiOverbought) {
-        finalScore = clamp(finalScore + 0.05, -1, 1);
-        pairTag = '_rel_top_long';
-      } else if (sig.symbol === topShort.symbol && sig.bearAligned && sig.funding >= 0 && sig.rsi > cfg.rsiOversold) {
-        finalScore = clamp(finalScore - 0.05, -1, 1);
-        pairTag = '_rel_top_short';
-      }
+    if (topLong && sig.symbol === topLong.symbol && sig.bullAligned && sig.funding <= cfg.longPenaltyFundingRate && sig.rsi < cfg.rsiOverbought) {
+      finalScore = clamp(finalScore + 0.05, -1, 1);
+      pairTag = '_top_leader';
+    } else if (topShort && sig.symbol === topShort.symbol && sig.bearAligned && sig.funding >= 0 && sig.rsi > cfg.rsiOversold) {
+      finalScore = clamp(finalScore - 0.05, -1, 1);
+      pairTag = '_top_leader';
     }
 
     const currentSide = Number(currentSidesBySymbol.get(sig.symbol) ?? 0);
@@ -394,9 +447,9 @@ export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new 
       desiredSide,
       paceEligible,
       reason: desiredSide > 0
-        ? `long_sniper${pairTag}`
+        ? `long_mhf_breakout${pairTag}`
         : desiredSide < 0
-          ? `short_sniper${pairTag}`
+          ? `short_mhf_breakout${pairTag}`
           : sig.reason,
     };
   });

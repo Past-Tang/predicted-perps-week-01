@@ -4,37 +4,39 @@
 import { PERP_SYMBOL_RE } from './hyperliquid-feeds.mjs';
 
 export const RISK_DEFAULTS = {
-  maxGrossLeverage: 0.30, // v3 MPPM(10) sniper cap: <= 0.30x ($30,000) gross notional
-  maxNetDeltaFrac: 0.20, // v3 directional beta cap: |longNotional - shortNotional| <= 0.20x ($20,000)
-  maxSinglePerpFrac: 0.11, // max 11% ($11,000) equity per symbol
-  maxOrderFrac: 0.11, // max 11% equity per single order
-  maxConcurrentPositions: 3, // max 3 concurrent positions
-  minRebalanceUsd: 1600, // absolute deadband floor ($1,600)
-  relativeDeadbandFrac: 0.25, // 25% relative notional deadband: |target - current| >= max($1600, 0.25*|target|)
+  maxGrossLeverage: 1.72, // v4.0 High-Conviction scale: 1.25x-1.72x gross within 2.0x buying power (0 liquidation risk)
+  maxNetDeltaFrac: 1.65, // allow full multi-leader directional crypto breakouts up to 1.65x
+  minLeaderFrac: 0.40, // 0.40x-0.55x equity per confirmed ER >= 0.36 multi-horizon leader
+  maxSinglePerpFrac: 0.55,
+  maxOrderFrac: 0.22, // 22% equity per single order (safely below predicted.gg 25% per-order rule; pyramids in 2-3 tranches)
+  pyramidThirdTranchePnlPct: 0.0030, // require >= +0.30% unrealized profit before adding >0.44x pyramid tranche
+  maxConcurrentPositions: 4, // up to 4 concurrent leaders
+  minRebalanceUsd: 2500, // absolute deadband floor ($2,500)
+  relativeDeadbandFrac: 0.15, // 15% relative notional deadband once target reached
+  buyingPowerBufferFrac: 0.12, // keep >= 12% equity (~$12k) unused buying-power margin buffer under 2.0x limit
   minOrderUsd: 50,
-  limitCollarBps: 8, // 8 bps marketable collared-limit buffer on entries/slices
-  targetBarVol: 0.0026, // 26 bps per 15m bar reference volatility
-  perPositionStopPct: 0.011, // -1.1% adverse mark move closes single perp (<= 0.12% equity impact)
-  breakevenArmPct: 0.0075, // once unrealized >= +0.75%, arm +0.20% profit-protect floor
-  breakevenLockPct: 0.0020, // initial +0.20% breakeven lock with 55 bps trend breathing room
-  positionTrailArmPct: 0.014, // once unrealized >= +1.40%, trail uncapped at peakPnlPct - 0.65%
-  positionTrailDrawbackPct: 0.0065,
-  flipCooldownMs: 40 * 60 * 1000, // 40m per-symbol anti-whipsaw flip-lock after ANY close
-  stopCooldownMs: 40 * 60 * 1000, // 40m cooldown after per-position stop
-  dailyStopLossPct: -0.0018, // -0.18% (-$180) UTC daily split hard stop
+  limitCollarBps: 10, // 10 bps marketable collared-limit buffer on entries/pyramids
+  highVolDampenThreshold: 0.011, // dampen leader size only if 15m bar sigma > 1.10%
+  perPositionStopPct: 0.0075, // tight -0.75% per-perp price stop
+  breakevenArmPct: 0.0095, // once underlying move >= +0.95%, protect +0.25% breakeven
+  breakevenLockPct: 0.0025,
+  positionTrailArmPct: 0.0180, // winning runner >= +1.80% underlying move trails uncapped at peakMove - 0.70%
+  positionTrailDrawbackPct: 0.0070,
+  flipCooldownMs: 45 * 60 * 1000, // 45m per-symbol flip/whipsaw cooldown
+  stopCooldownMs: 45 * 60 * 1000, // 45m cooldown after per-position stop
+  dailyStopLossPct: -0.0120, // disciplined -1.20% hard daily split stop
   postHaltUnlockDelayMs: 5_000, // wait until 00:00:05Z next UTC day after a halted split
-  initialLockArmPct: 0.0018, // +0.18% daily peak arms +0.08% initial pullback floor
-  initialLockFloorPct: 0.0008,
-  trailingArmPct: 0.0032, // >= +0.32% daily peak arms uncapped HWM trail (dayPeakReturn - 0.12%)
-  trailingDrawbackPct: 0.0012,
-  subParGuardLowUsd: 99_960, // suppress sub-par Tier-1 lock in [$99,960, $100,035) unless peak >= +0.32%
-  subParGuardHighUsd: 100_035,
-  paceTargetFills: 14, // disable all PACE probes completely once window_fills >= 14
-  paceSliceUsd: 1850, // calibrated $1,500-$2,200 collared-limit slice
+  initialLockArmPct: 0.0180, // arm +1.10% daily profit floor ONLY once dayPeakReturn >= +1.80%
+  initialLockFloorPct: 0.0110,
+  trailingArmPct: 0.0220, // above +2.20%, trail continuously uncapped at dayPeakReturn - 0.60%
+  trailingDrawbackPct: 0.0060,
+  tier1MinLockEquityUsd: 101_500, // require total equity >= $101,500 before Tier-1 daily lock halts trading
+  paceTargetFills: 14, // PACE probes disabled once window_fills >= 14
+  paceSliceUsd: 1850,
   paceMinUsd: 1500,
   paceMaxUsd: 2200,
-  paceCooldownMs: 40 * 60 * 1000, // 40m stagger between pace probes per symbol
-  volumeCapRetryFactor: 0.88, // adaptive HTTP 422 volume_cap retry multiplier (details.max_qty * 0.88)
+  paceCooldownMs: 45 * 60 * 1000,
+  volumeCapRetryFactor: 0.88, // adaptive HTTP 422 volume_cap downsizing (details.max_qty * 0.88)
 };
 
 export function utcDayKey(nowMs = Date.now()) {
@@ -76,17 +78,17 @@ export function createInitialState(equity, nowMs = Date.now()) {
 }
 
 /**
- * Computes the uncapped dynamic High-Water-Mark trailing profit-lock floor for a UTC split:
- * - Below +0.18% peak: null (no lock armed; let breakout develop)
- * - [+0.18%, +0.32%) peak: +0.08% floor
- * - >= +0.32% peak: continuous uncapped `dayPeakReturn - 0.12%` (+0.50% -> +0.38%, +1.00% -> +0.88%, +1.60% -> +1.48%)
+ * Computes the v4.0 high-scale uncapped dynamic High-Water-Mark daily profit-lock floor:
+ * - Below +1.80% peak: null (no micro-halt; let multi-horizon trends compound!)
+ * - [+1.80%, +2.20%) peak: +1.10% floor (gated by total equity >= $101,500 in updateDailySplitState)
+ * - >= +2.20% peak: continuous uncapped `dayPeakReturn - 0.60%` (+3.0% -> +2.4%, +5.0% -> +4.4%, +8.0% -> +7.4%)
  */
 export function computeDynamicProfitLockFloor(peakReturnPct, cfg = RISK_DEFAULTS) {
   if (!(Number.isFinite(peakReturnPct))) return null;
-  const trailArm = cfg.trailingArmPct ?? 0.0032;
-  const trailDrawback = cfg.trailingDrawbackPct ?? 0.0012;
-  const initArm = cfg.initialLockArmPct ?? 0.0018;
-  const initFloor = cfg.initialLockFloorPct ?? 0.0008;
+  const trailArm = cfg.trailingArmPct ?? 0.0220;
+  const trailDrawback = cfg.trailingDrawbackPct ?? 0.0060;
+  const initArm = cfg.initialLockArmPct ?? 0.0180;
+  const initFloor = cfg.initialLockFloorPct ?? 0.0110;
 
   if (peakReturnPct >= trailArm) {
     return Math.max(initFloor, peakReturnPct - trailDrawback);
@@ -98,9 +100,8 @@ export function computeDynamicProfitLockFloor(peakReturnPct, cfg = RISK_DEFAULTS
 }
 
 /**
- * Seamless 00:00:00Z UTC split rollover (never auto-flattening healthy positions at midnight!),
- * uncapped dynamic HWM trailing profit-lock ratchet, sub-par lock guard ($99,960..$100,035),
- * and -0.18% daily hard stop.
+ * Seamless 00:00:00Z UTC split rollover, v4.0 high-scale HWM trailing ratchet (+1.80% -> +1.10%,
+ * >= +2.20% -> peak - 0.60%), $101,500 Tier-1 equity gate, and -1.20% hard daily split stop.
  */
 export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = RISK_DEFAULTS) {
   const day = utcDayKey(nowMs);
@@ -137,19 +138,16 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
     next.dayLockedFloorPct = candidateFloor;
   }
 
-  const lowPar = cfg.subParGuardLowUsd ?? 99_960;
-  const highPar = cfg.subParGuardHighUsd ?? 100_035;
-  const trailArm = cfg.trailingArmPct ?? 0.0032;
-  // Sub-par lock guard: when current equity sits in [$99,960, $100,035), only lock on pullback
-  // if equity >= $100,035 OR dayPeakReturn >= +0.32%, avoiding halting -$15 shy of $100k par.
-  const inSubParBand = equity >= lowPar && equity < highPar;
-  const subParGuardActive = inSubParBand && peakReturnPct < trailArm;
+  // Require current total equity >= $101,500 before any Tier-1 (< +2.20% peak) daily lock halts trading!
+  const minLockEq = cfg.tier1MinLockEquityUsd ?? 101_500;
+  const trailArm = cfg.trailingArmPct ?? 0.0220;
+  const tier1EquityGateBlocked = peakReturnPct < trailArm && equity < minLockEq;
 
   if (!next.dayHalted) {
     if (dayReturnPct <= cfg.dailyStopLossPct) {
       next.dayHalted = true;
       next.dayHaltReason = `daily_stop_loss_${(dayReturnPct * 100).toFixed(3)}pct`;
-    } else if (next.dayLockedFloorPct !== null && dayReturnPct <= next.dayLockedFloorPct && !subParGuardActive) {
+    } else if (next.dayLockedFloorPct !== null && dayReturnPct <= next.dayLockedFloorPct && !tier1EquityGateBlocked) {
       next.dayHalted = true;
       next.dayHaltReason = `hwm_profit_lock_${(dayReturnPct * 100).toFixed(3)}pct_floor_${(next.dayLockedFloorPct * 100).toFixed(2)}pct`;
     }
@@ -161,7 +159,7 @@ export function updateDailySplitState(state, equity, nowMs = Date.now(), cfg = R
     dayReturnPct,
     peakReturnPct,
     lockedFloorPct: next.dayLockedFloorPct,
-    subParGuardActive,
+    subParGuardActive: tier1EquityGateBlocked,
     halted: next.dayHalted,
     awaitingMidnightUnlock,
     haltReason: next.dayHaltReason,
@@ -265,6 +263,23 @@ export function enforceGrossAndNetCaps(notionalMap, equity, cfg = RISK_DEFAULTS)
   return out;
 }
 
+/** Compute v4.0 high-conviction leader target fraction in [0.40x, 0.55x] equity. */
+export function computeLeaderAllocationFrac(sig, cfg = RISK_DEFAULTS) {
+  const minFrac = cfg.minLeaderFrac ?? 0.40;
+  const maxFrac = cfg.maxSinglePerpFrac ?? 0.55;
+  const er = Number(sig.efficiencyRatio ?? 0.36);
+  const absScore = Math.abs(Number(sig.score ?? 0));
+  const erNorm = Math.min(1, Math.max(0, (er - 0.36) / 0.24));
+  const scoreNorm = Math.min(1, Math.max(0, (absScore - 0.38) / 0.44));
+  let frac = minFrac + (maxFrac - minFrac) * (0.55 * erNorm + 0.45 * scoreNorm);
+  const highVolCut = cfg.highVolDampenThreshold ?? 0.011;
+  if (Number(sig.realizedVol ?? 0) > highVolCut) {
+    const damp = Math.max(0.65, highVolCut / Number(sig.realizedVol));
+    frac *= damp;
+  }
+  return Math.min(maxFrac, Math.max(minFrac * 0.65, frac));
+}
+
 export function computeTargetAllocations(signals, equity, state, nowMs = Date.now(), positionsBySymbol = new Map(), cfg = RISK_DEFAULTS) {
   const targets = new Map();
   for (const sig of signals) targets.set(sig.symbol, 0);
@@ -274,7 +289,7 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
   const entriesLockedUntilMidnight = Number(state.postHaltUnlockAtMs ?? 0) > nowMs;
   const fillsSoFar = Number(state.raceFillsEstimate ?? 0);
 
-  // Partition candidates into: (a) continuing existing positions, (b) fresh sniper entries, (c) calibrated <14-fill pace probes.
+  // Partition candidates into: (a) continuing/pyramiding open runners, (b) fresh multi-horizon leaders, (c) <14-fill pace probes.
   const heldContinuing = [];
   const freshConviction = [];
   const paceCandidates = [];
@@ -285,6 +300,10 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
     const currentSide = Math.sign(currentQty);
     const markPx = Number(sig.markPx || pos?.markPrice || 0);
     const currentNotional = currentQty * markPx;
+    const avgCost = Number(pos?.avgCost ?? 0);
+    const posPnlPct = currentSide !== 0 && avgCost > 0 && markPx > 0
+      ? (currentSide > 0 ? (markPx - avgCost) / avgCost : (avgCost - markPx) / avgCost)
+      : 0;
 
     // Transient missing-candles / wide-spread hold guard: preserve exact existing notional.
     if (sig.holdExisting && currentSide !== 0) {
@@ -296,34 +315,41 @@ export function computeTargetAllocations(signals, equity, state, nowMs = Date.no
     const flipLock = state.flipLocks?.[sig.symbol];
     const desiredSide = sig.desiredSide;
 
-    // If we already hold an aligned position that passes hold threshold (including a riding PACE probe), keep it!
-    if (currentSide !== 0 && desiredSide === currentSide) {
-      const volScale = Math.min(1.20, Math.max(0.45, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
-      const convictionScale = Math.min(1, Math.max(0.60, Math.abs(sig.score)));
-      const fullTargetUsd = currentSide * Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale) * equity;
-      // Do not artificially inflate a compact PACE probe to full size unless full sniper entry conviction is met.
-      const keepUsd = Math.abs(sig.score) >= 0.42 && (sig.efficiencyRatio ?? 0) >= 0.32
+    // Hold or pyramid open runners! Even if 15m ER consolidates while runner is >= +0.80% in profit, hold and let HWM stop trail!
+    const profitableRunnerHold = currentSide !== 0
+      && posPnlPct >= 0.008
+      && ((currentSide > 0 && sig.score >= -0.05) || (currentSide < 0 && sig.score <= 0.05));
+
+    if (currentSide !== 0 && (desiredSide === currentSide || profitableRunnerHold)) {
+      const leaderFrac = computeLeaderAllocationFrac(sig, cfg);
+      // Allow pyramiding past 2 tranches (>0.44x) once position is >= +0.30% in profit; otherwise cap at 2 tranches (0.44x) or hold current.
+      const maxAllowedFrac = posPnlPct >= (cfg.pyramidThirdTranchePnlPct ?? 0.0030)
+        ? leaderFrac
+        : Math.min(leaderFrac, Math.max(cfg.minLeaderFrac ?? 0.40, (cfg.maxOrderFrac ?? 0.22) * 2));
+      const fullTargetUsd = currentSide * maxAllowedFrac * equity;
+      const canScaleIn = !entriesLockedUntilMidnight
+        && Math.abs(sig.score) >= 0.38
+        && (sig.efficiencyRatio ?? 0) >= 0.36
+        && posPnlPct >= -0.0015;
+      const keepUsd = canScaleIn && Math.abs(fullTargetUsd) > Math.abs(currentNotional)
         ? fullTargetUsd
         : currentNotional;
       heldContinuing.push({ sig, desiredUsd: keepUsd, lockedHold: false });
       continue;
     }
 
-    // Block new entries before 00:00:05Z post-halt unlock or while inside 40m anti-whipsaw cooldown.
+    // Block new entries before 00:00:05Z post-halt unlock or while inside 45m anti-whipsaw cooldown.
     if (entriesLockedUntilMidnight || nowMs < cooldownUntil) continue;
     if (flipLock && nowMs < Number(flipLock.untilMs ?? 0)) continue;
 
-    // Also prevent in-position single-tick side flip within 40 minutes of opening (flatten instead).
+    // Prevent in-position single-tick side flip within 45 minutes of opening (flatten instead).
     const openedAtMs = Number(state.entryPrices?.[sig.symbol]?.openedAtMs ?? 0);
     if (currentSide !== 0 && desiredSide !== 0 && desiredSide !== currentSide && openedAtMs > 0 && nowMs - openedAtMs < cfg.flipCooldownMs) {
       continue;
     }
 
     if (desiredSide !== 0) {
-      const volScale = Math.min(1.20, Math.max(0.45, cfg.targetBarVol / Math.max(sig.realizedVol, 0.0008)));
-      const erBoost = (sig.efficiencyRatio ?? 0) >= 0.45 ? 1.08 : 1.0;
-      const convictionScale = Math.min(1, Math.max(0.65, Math.abs(sig.score) * erBoost));
-      const absFrac = Math.min(cfg.maxSinglePerpFrac, cfg.maxSinglePerpFrac * volScale * convictionScale);
+      const absFrac = computeLeaderAllocationFrac(sig, cfg);
       const desiredUsd = desiredSide * absFrac * equity;
       freshConviction.push({ sig, desiredUsd });
       continue;
@@ -542,13 +568,10 @@ export function planRebalanceOrders({
       continue;
     }
 
-    // Same-side scale up, fresh sniper entry, or partial trim.
+    // Same-side pyramid scale-in, fresh leader entry, or partial portfolio-cap trim.
     const reducing = Math.abs(targetNotional) < Math.abs(currentNotional);
-    if (reducing) {
-      nextCooldowns[symbol] = nowMs + cfg.flipCooldownMs;
-    }
-    // Use $1,500-$2,200 collared-limit slices while window_fills < 14; full single-order cap once >= 14.
-    const sliceCapUsd = !reducing && fillsUnderPaceCap
+    // Use $1,500-$2,200 collared-limit slices ONLY for initial <14-fill pace probes; full 0.22x tranches for v4.0 leaders.
+    const sliceCapUsd = !reducing && isPaceSlice
       ? Math.min(maxOrderUsd, cfg.paceMaxUsd)
       : maxOrderUsd;
     const cappedDeltaUsd = reducing

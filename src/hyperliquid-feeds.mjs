@@ -3,10 +3,10 @@
 
 export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
-export const MAX_SPREAD_BPS = 4.0;
+export const MAX_SPREAD_BPS = 4.5;
 export const PACE_MAX_SPREAD_BPS = 3.0;
-export const DEFAULT_CANDLE_COUNT = 54;
-export const MAX_ACTIVE_PERPS = 10;
+export const DEFAULT_CANDLE_COUNT = 196; // 49h of 15m bars -> exact 15m + 1h + 4h multi-horizon alignment
+export const MAX_ACTIVE_PERPS = 16; // covers BTC, ETH, SOL, XRP, DOGE, HYPE, SUI, AVAX, LINK, AAVE, NEAR, UNI+
 
 export function extractPerpBase(symbol) {
   if (typeof symbol !== 'string') return null;
@@ -108,6 +108,14 @@ export function computeSpreadBps(impactPxs, midPx) {
   return ((ask - bid) / ref) * 10_000;
 }
 
+export function computeBookSkewBps(impactPxs, midPx) {
+  if (!Array.isArray(impactPxs) || impactPxs.length < 2 || !(midPx > 0)) return 0;
+  const bid = Number(impactPxs[0]);
+  const ask = Number(impactPxs[1]);
+  if (!(bid > 0) || !(ask >= bid)) return 0;
+  return (((bid + ask) / 2 - midPx) / midPx) * 10_000;
+}
+
 export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIVE_PERPS, heldSymbols = null) {
   if (!Array.isArray(payload) || payload.length < 2) {
     throw new Error('Unexpected Hyperliquid metaAndAssetCtxs payload');
@@ -132,6 +140,7 @@ export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIV
     const spreadBps = computeSpreadBps(ctx.impactPxs, midPx);
     const spreadOk = spreadBps === null || spreadBps <= MAX_SPREAD_BPS;
     const basisBps = oraclePx > 0 ? ((markPx - oraclePx) / oraclePx) * 10_000 : 0;
+    const bookSkewBps = computeBookSkewBps(ctx.impactPxs, midPx);
 
     snapshots.push({
       ...inst,
@@ -144,6 +153,7 @@ export function parseMetaAndAssetCtxs(payload, instruments, maxPerps = MAX_ACTIV
       spreadBps,
       spreadOk,
       basisBps,
+      bookSkewBps,
       maxLeverage: Number(universe[i]?.maxLeverage ?? 5) || 5,
     });
   }

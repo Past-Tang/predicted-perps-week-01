@@ -1,5 +1,5 @@
 // Live crypto perpetuals daemon for predicted-perps-week-01 (Node 22+, stdlib only).
-// v3.1 Barbell Podium Attacker: ER>=0.32 sniper entries + uncapped dynamic HWM trailing profit-lock ratchet.
+// v4.0 High-Conviction Scale-Up: 1.25x-1.72x multi-horizon (15m+1h+4h, ER>=0.36) breakouts + uncapped HWM daily ratchet.
 //
 // Usage:
 //   Dry run (0 orders sent): node src/bot.mjs --dry-run
@@ -233,22 +233,42 @@ export async function runCycle(cfg, runtimeState) {
   }
 
   const results = [];
-  let remainingBp = Number.isFinite(buyingPower) && buyingPower > 0 ? buyingPower : equity;
+  const bpBufferUsd = equity * (RISK_DEFAULTS.buyingPowerBufferFrac ?? 0.12);
+  let remainingBp = Number.isFinite(buyingPower) && buyingPower > 0 ? buyingPower : equity * 2;
   for (const entry of plan.orders) {
-    const req = entry.request;
+    let req = entry.request;
+    let estUsd = entry.estNotionalUsd;
     if (isProtectedBindOrder(req)) {
       console.warn(`  BLOCKED protected bind/non-perp order: ${req.symbol} ${req.client_order_id}`);
       continue;
     }
-    if (entry.priority === 'open' && remainingBp < entry.estNotionalUsd * 1.1) {
-      console.warn(`  SKIPPED open order (low buying power $${remainingBp.toFixed(0)}): ${req.symbol}`);
-      continue;
+    if (entry.priority === 'open') {
+      const usableBp = Math.max(0, remainingBp - bpBufferUsd);
+      if (usableBp < RISK_DEFAULTS.minOrderUsd) {
+        console.warn(`  SKIPPED open order (preserving 12% buying-power buffer, remBp=$${remainingBp.toFixed(0)}): ${req.symbol}`);
+        continue;
+      }
+      // Gracefully downsize opening tranche if needed to stay safely inside 2.0x buying power buffer.
+      if (estUsd > usableBp) {
+        const meta = entry.meta ?? {};
+        const markPx = meta.markPx ?? 0;
+        const inc = meta.qtyIncrement ?? 0.0001;
+        const dec = meta.qtyDecimals ?? 4;
+        const minQty = meta.minQty ?? inc;
+        if (markPx > 0) {
+          const fitQty = floorToIncrement(usableBp / markPx, inc, dec);
+          if (fitQty < minQty || fitQty * markPx < RISK_DEFAULTS.minOrderUsd) continue;
+          req = { ...req, qty: formatQty(fitQty, dec) };
+          estUsd = fitQty * markPx;
+        }
+      }
     }
     if (cfg.dryRun) {
       const pxDesc = req.limit_price ? `@<=${req.limit_price}` : '@mkt';
-      console.log(`  [DRY-RUN] would ${req.side} ${req.qty} ${req.symbol} ${pxDesc} (~$${entry.estNotionalUsd.toFixed(2)}) tag=${req.client_order_id} (${entry.reason})`);
-      if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
-      results.push({ dryRun: true, ...entry });
+      console.log(`  [DRY-RUN] would ${req.side} ${req.qty} ${req.symbol} ${pxDesc} (~$${estUsd.toFixed(2)}) tag=${req.client_order_id} (${entry.reason})`);
+      if (entry.priority === 'open') remainingBp -= estUsd;
+      else remainingBp += estUsd;
+      results.push({ dryRun: true, ...entry, request: req, estNotionalUsd: estUsd });
       continue;
     }
     try {
@@ -259,7 +279,8 @@ export async function runCycle(cfg, runtimeState) {
       }, 25_000);
       const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
       const status = accepted.order?.status ?? 'accepted';
-      if (entry.priority === 'open') remainingBp -= entry.estNotionalUsd;
+      if (entry.priority === 'open') remainingBp -= estUsd;
+      else remainingBp += estUsd;
       if (status === 'filled' || status === 'partially_filled') {
         state.raceFillsEstimate = Number(state.raceFillsEstimate ?? 0) + 1;
       }
@@ -322,7 +343,7 @@ async function main() {
   const cfg = { baseUrl, apiKey, commit8, dryRun, pollSec, maxPerps, symbolFilter, stateFile };
 
   console.log(
-    `Starting Aegis Sniper Perps v3.1 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
+    `Starting Aegis Sniper Perps v4.0 daemon (mode=${dryRun ? 'dry-run' : 'live'}, commit8=${commit8}, ` +
     `pollSec=${pollSec}, maxPerps=${maxPerps}, once=${once || dryRun})`,
   );
 

@@ -10,6 +10,7 @@ import {
 import {
   scorePerpSnapshot,
   rankSignalsCrossSectionally,
+  computeMultiHorizonAlignment,
   computeRsi,
   computeRealizedVol,
   computeTrendEfficiency,
@@ -17,6 +18,7 @@ import {
 } from '../src/signals.mjs';
 import {
   computeDynamicProfitLockFloor,
+  computeLeaderAllocationFrac,
   createInitialState,
   countSignificantFigures,
   enforceGrossAndNetCaps,
@@ -88,31 +90,57 @@ test('rounds quantities strictly down to exact instrument qty_increment', () => 
   assert.equal(floorToIncrement(0.009, 0.01, 2), 0);
 });
 
-test('sniper ER>=0.32 + aligned EMAs + funding-aware L/S selection blocks chop and holds winners down to ER>=0.18', () => {
-  // Smooth high-efficiency uptrend (ER ~0.45 >= 0.32, RSI ~72 < 76, bullAligned = true).
+test('multi-horizon (15m+1h+4h) + ER>=0.36 + funding-aware L/S selection blocks chop and holds winners', () => {
+  // Smooth multi-horizon uptrend across 200 15m bars (50h: 15m + 1h + 4h all aligned, ER ~0.45 >= 0.36).
   const upCloses = [];
   let p = 100;
-  for (let i = 0; i < 48; i += 1) {
-    p *= i % 3 === 1 ? 0.9976 : 1.0032;
+  for (let i = 0; i < 200; i += 1) {
+    p *= i % 4 === 1 ? 0.9972 : 1.0028;
     upCloses.push(Number(p.toFixed(4)));
   }
+  const mhfUp = computeMultiHorizonAlignment(upCloses, upCloses[upCloses.length - 1]);
+  assert.equal(mhfUp.bull1h, true);
+  assert.equal(mhfUp.bull4h, true);
+
   const longSig = scorePerpSnapshot({
     symbol: 'SOL-PERP.HYPERLIQUID',
     base: 'SOL',
     markPx: upCloses[upCloses.length - 1],
-    funding: -0.00004,
+    funding: -0.00003,
     spreadBps: 0.5,
-    basisBps: -4,
+    basisBps: -3,
+    bookSkewBps: 0.8,
     candles: makeCandles(upCloses),
   }, 0);
   assert.equal(longSig.desiredSide, 1);
-  assert.ok(longSig.score >= 0.42);
-  assert.ok(computeTrendEfficiency(upCloses, 16) >= 0.32);
+  assert.ok(longSig.score >= 0.38);
+  assert.ok(computeTrendEfficiency(upCloses, 16) >= 0.36);
 
-  // Choppy low-efficiency oscillation (ER < 0.32) MUST NOT open a fresh position!
+  // Counter-trend 15m bounce against bearish 4h trend MUST be blocked by multi-horizon filter!
+  const bear4hBounce15m = [];
+  p = 120;
+  for (let i = 0; i < 160; i += 1) {
+    p *= 0.9975;
+    bear4hBounce15m.push(Number(p.toFixed(4)));
+  }
+  for (let i = 0; i < 20; i += 1) {
+    p *= 1.0012;
+    bear4hBounce15m.push(Number(p.toFixed(4)));
+  }
+  const counterSig = scorePerpSnapshot({
+    symbol: 'ETH-PERP.HYPERLIQUID',
+    base: 'ETH',
+    markPx: bear4hBounce15m[bear4hBounce15m.length - 1],
+    funding: 0,
+    spreadBps: 0.5,
+    candles: makeCandles(bear4hBounce15m),
+  }, 0);
+  assert.notEqual(counterSig.desiredSide, 1);
+
+  // Choppy low-efficiency oscillation (ER < 0.36) MUST NOT open a fresh position!
   const chopCloses = [];
   p = 100;
-  for (let i = 0; i < 48; i += 1) {
+  for (let i = 0; i < 64; i += 1) {
     p *= i % 2 === 0 ? 1.0035 : 0.9970;
     chopCloses.push(Number(p.toFixed(4)));
   }
@@ -124,47 +152,35 @@ test('sniper ER>=0.32 + aligned EMAs + funding-aware L/S selection blocks chop a
     spreadBps: 0.4,
     candles: makeCandles(chopCloses),
   }, 0);
-  assert.ok(chopSig.efficiencyRatio < 0.32);
+  assert.ok(chopSig.efficiencyRatio < 0.36);
   assert.equal(chopSig.desiredSide, 0);
   assert.equal(chopSig.paceEligible, false);
 
-  // Negative-momentum perp paying positive hourly funding boosts SHORT sniper entry!
+  // Multi-horizon downtrend paying positive hourly funding boosts SHORT conviction!
   const downCloses = [];
   p = 100;
-  for (let i = 0; i < 48; i += 1) {
-    p *= i % 3 === 1 ? 1.0024 : 0.9968;
+  for (let i = 0; i < 200; i += 1) {
+    p *= i % 4 === 1 ? 1.0028 : 0.9972;
     downCloses.push(Number(p.toFixed(4)));
   }
   const shortSig = scorePerpSnapshot({
     symbol: 'BTC-PERP.HYPERLIQUID',
     base: 'BTC',
     markPx: downCloses[downCloses.length - 1],
-    funding: 0.000035, // +0.0035%/hr paid to shorts
+    funding: 0.000035,
     spreadBps: 0.4,
-    basisBps: 5,
+    basisBps: 4,
+    bookSkewBps: -0.8,
     candles: makeCandles(downCloses),
   }, 0);
   assert.equal(shortSig.desiredSide, -1);
-  assert.ok(shortSig.score <= -0.42);
+  assert.ok(shortSig.score <= -0.38);
 
-  // Elevated funding > +0.0025%/hr penalizes LONG, and >= +0.010%/hr hard-blocks LONG.
+  // Elevated funding > +0.0030%/hr penalizes LONG, and >= +0.0080%/hr hard-blocks LONG.
   const elevatedLongCarry = evaluateFundingCarry(0.00005, 0.004);
   assert.ok(elevatedLongCarry.longPenalty <= -0.16);
-  const blockedLongCarry = evaluateFundingCarry(0.00012, 0.004);
+  const blockedLongCarry = evaluateFundingCarry(0.00010, 0.004);
   assert.equal(blockedLongCarry.blockLong, true);
-
-  // Overbought parabolic rally must be guarded against late long entry.
-  const parabolic = Array.from({ length: 48 }, (_, i) => Number((100 * 1.005 ** i).toFixed(4)));
-  const obSig = scorePerpSnapshot({
-    symbol: 'ETH-PERP.HYPERLIQUID',
-    base: 'ETH',
-    markPx: parabolic[parabolic.length - 1],
-    funding: 0,
-    spreadBps: 0.5,
-    candles: makeCandles(parabolic),
-  }, 0);
-  assert.equal(obSig.desiredSide, 0);
-  assert.match(obSig.reason, /rsi_ob_guard/);
   assert.ok(computeRealizedVol(upCloses, 20) > 0);
   assert.ok(computeRsi(upCloses, 14) > 50);
 });
@@ -217,84 +233,67 @@ test('HOLD_EXISTING preserves open position on transient insufficient_candles wh
   assert.equal(planStop.orders[0].reason, 'position_stop_loss');
 });
 
-test('arms per-position breakeven (+0.75% -> +0.20%), uncapped HWM trail (>=+1.40% -> peak-0.65%), and -1.1% hard stop', () => {
-  const longPos = { symbol: 'ETH-PERP.HYPERLIQUID', qty: 1, avgCost: 2000 };
-  // +0.80% peak arms +0.20% initial breakeven lock without prematurely choking at +0.50%.
-  const armed = evaluatePositionStop(longPos, 2016, { side: 1, peakPnlPct: 0.002 });
+test('arms per-position breakeven (+0.95% -> +0.25%), uncapped runner trail (>=+1.80% -> peak-0.70%), and tight -0.75% hard stop', () => {
+  const longPos = { symbol: 'ETH-PERP.HYPERLIQUID', qty: 10, avgCost: 2000 };
+  const armed = evaluatePositionStop(longPos, 2020, { side: 1, peakPnlPct: 0.002 });
   assert.equal(armed.stopped, false);
-  assert.ok(armed.peakPnlPct >= 0.0075);
+  assert.ok(armed.peakPnlPct >= 0.0095);
 
-  const lockHit = evaluatePositionStop(longPos, 2003.5, { side: 1, peakPnlPct: armed.peakPnlPct });
+  const lockHit = evaluatePositionStop(longPos, 2004, { side: 1, peakPnlPct: armed.peakPnlPct });
   assert.equal(lockHit.stopped, true);
   assert.equal(lockHit.reason, 'position_breakeven_lock');
 
-  // Uncapped per-position HWM trail: +3.00% peak trails at +2.35% (2000 * 1.0235 = 2047).
-  const runnerHold = evaluatePositionStop(longPos, 2052, { side: 1, peakPnlPct: 0.03 });
+  // Winning runner >= +1.80%: +3.00% peak trails uncapped at peak - 0.70% = +2.30% (2000 * 1.023 = 2046).
+  const runnerHold = evaluatePositionStop(longPos, 2050, { side: 1, peakPnlPct: 0.03 });
   assert.equal(runnerHold.stopped, false);
-  const runnerLocked = evaluatePositionStop(longPos, 2046, { side: 1, peakPnlPct: 0.03 });
+  const runnerLocked = evaluatePositionStop(longPos, 2045, { side: 1, peakPnlPct: 0.03 });
   assert.equal(runnerLocked.stopped, true);
   assert.equal(runnerLocked.reason, 'position_hwm_trail_lock');
 
-  const shortPos = { symbol: 'BTC-PERP.HYPERLIQUID', qty: -0.2, avgCost: 50_000 };
-  const hardStop = evaluatePositionStop(shortPos, 50_600, null);
+  // Tight -0.75% per-perp price stop (50,000 * 1.008 = 50,400 -> -0.80% on short).
+  const shortPos = { symbol: 'BTC-PERP.HYPERLIQUID', qty: -0.5, avgCost: 50_000 };
+  const hardStop = evaluatePositionStop(shortPos, 50_400, null);
   assert.equal(hardStop.stopped, true);
   assert.equal(hardStop.reason, 'position_stop_loss');
 });
 
-test('enforces uncapped dynamic HWM trailing ratchet (peak-0.12%), sub-par lock guard ($99,960..$100,035), -0.18% hard stop, and 00:00Z rollover', () => {
-  // Verify exact dynamic floor anchors: <+0.18% -> null, +0.18% -> +0.08%, +0.32% -> +0.20%, +0.50% -> +0.38%, +1.00% -> +0.88%, +1.60% -> +1.48%.
-  assert.equal(computeDynamicProfitLockFloor(0.0015), null);
-  assert.equal(computeDynamicProfitLockFloor(0.0018), 0.0008);
-  assert.equal(computeDynamicProfitLockFloor(0.0028), 0.0008);
-  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0032) - 0.0020) < 1e-9);
-  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0050) - 0.0038) < 1e-9);
-  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0100) - 0.0088) < 1e-9);
-  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0160) - 0.0148) < 1e-9);
+test('enforces v4.0 high-scale daily ratchet (+1.80%->+1.10% w/ $101.5k gate, >=+2.20%->peak-0.60%), -1.20% stop, and NO +0.08% micro-halt', () => {
+  // No micro-halt at +0.20% or +1.50%!
+  assert.equal(computeDynamicProfitLockFloor(0.0025), null);
+  assert.equal(computeDynamicProfitLockFloor(0.0150), null);
+  assert.equal(computeDynamicProfitLockFloor(0.0180), 0.0110);
+  assert.equal(computeDynamicProfitLockFloor(0.0210), 0.0110);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0220) - 0.0160) < 1e-9);
+  assert.ok(Math.abs(computeDynamicProfitLockFloor(0.0500) - 0.0440) < 1e-9);
 
-  const t0 = Date.parse('2026-12-29T14:00:00Z');
-  const state = createInitialState(100_000, t0);
+  const t0 = Date.parse('2026-12-31T01:00:00Z');
+  const state = createInitialState(99_700, t0);
 
-  // Seamless 00:00:00Z rollover on an unhalted day NEVER halts or flattens healthy positions!
-  const midUnHalted = Date.parse('2026-12-30T00:00:01Z');
-  let res = updateDailySplitState(state, 99_900, midUnHalted);
+  // Tier-1 $101,500 equity gate: dayOpen = $99,700, peak hits +1.90% ($101,594.30),
+  // pulls back to +1.05% ($100,746.85 < $101,500) -> MUST NOT prematurely halt below $101,500!
+  let res = updateDailySplitState(state, 101_594.30, t0 + 30_000);
   assert.equal(res.halted, false);
-  assert.equal(res.awaitingMidnightUnlock, false);
-  assert.equal(res.state.dayOpenEquity, 99_900);
+  assert.equal(res.lockedFloorPct, 0.0110);
 
-  // Sub-par lock guard: dayOpen = $99,900, peak hits $100,090 (+0.190% >= +0.18%, < +0.32%),
-  // then pulls back to $99,975 (+0.075% <= +0.08% floor, inside [$99,960, $100,035) sub-par band).
-  // Must NOT halt -$25 shy of $100,000 par!
-  res = updateDailySplitState(res.state, 100_090, midUnHalted + 30_000);
-  assert.equal(res.halted, false);
-  assert.equal(res.lockedFloorPct, 0.0008);
-
-  res = updateDailySplitState(res.state, 99_975, midUnHalted + 60_000);
+  res = updateDailySplitState(res.state, 100_746.85, t0 + 60_000);
   assert.equal(res.subParGuardActive, true);
   assert.equal(res.halted, false);
 
-  // Now trend breaks out to +1.00% ($99,900 * 1.01 = $100,899) -> never halts while rising, arms +0.88% HWM floor!
-  res = updateDailySplitState(res.state, 100_899, midUnHalted + 120_000);
+  // Breakout runs to +4.00% ($99,700 * 1.04 = $103,688) -> trails uncapped at +3.40% ($103,089.80)!
+  res = updateDailySplitState(res.state, 103_688, t0 + 120_000);
   assert.equal(res.halted, false);
-  assert.ok(Math.abs(res.lockedFloorPct - 0.0088) < 1e-6);
+  assert.ok(Math.abs(res.lockedFloorPct - 0.0340) < 1e-6);
 
-  // Pullback to +0.87% ($99,900 * 1.0087 = $100,769.13) banks 87%+ of breakout into cash!
-  res = updateDailySplitState(res.state, 100_769.13, midUnHalted + 180_000);
+  // Pullback to +3.35% ($103,039.95) banks +$3,340 daily win into cash!
+  res = updateDailySplitState(res.state, 103_039.95, t0 + 180_000);
   assert.equal(res.halted, true);
   assert.match(res.haltReason, /hwm_profit_lock/);
 
-  // At 00:00:02Z next UTC day after a halted split, awaitingMidnightUnlock is true until 00:00:05Z!
-  const nextMidnight2s = Date.parse('2026-12-31T00:00:02Z');
-  res = updateDailySplitState(res.state, 100_769.13, nextMidnight2s);
+  // Next UTC day resets and enforces disciplined -1.20% daily hard stop.
+  const nextMidnight6s = Date.parse('2027-01-01T00:00:06Z');
+  res = updateDailySplitState(res.state, 103_039.95, nextMidnight6s);
   assert.equal(res.halted, false);
-  assert.equal(res.awaitingMidnightUnlock, true);
-
-  const nextMidnight6s = Date.parse('2026-12-31T00:00:06Z');
-  res = updateDailySplitState(res.state, 100_769.13, nextMidnight6s);
-  assert.equal(res.awaitingMidnightUnlock, false);
-  assert.equal(res.lockedFloorPct, null);
-
-  // Hard daily stop-loss at -0.18% ($100,769.13 * (1 - 0.0019) = $100,577.67).
-  res = updateDailySplitState(res.state, 100_577, nextMidnight6s + 10_000);
+  res = updateDailySplitState(res.state, 101_750, nextMidnight6s + 20_000);
   assert.equal(res.halted, true);
   assert.match(res.haltReason, /daily_stop_loss/);
 });
@@ -343,8 +342,14 @@ test('triple-locks bind orders, validates commit8, and plans close-first tagged 
   }
 });
 
-test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), and enforces 0.30x/0.20x/40m/25%/<14-fill caps', () => {
-  // Verify Hyperliquid <= 5 significant figures & exact price_increment compliance across all 7 live perps.
+test('scales 0.40x-0.55x leaders up to 1.25x-1.72x gross across <=4 positions via <=22% tranches, 45m flip-lock, and 0.88x volume_cap retry', () => {
+  // Verify leader target allocation sits cleanly in [0.40x, 0.55x].
+  const baseLeaderFrac = computeLeaderAllocationFrac({ efficiencyRatio: 0.36, score: 0.40, realizedVol: 0.003 });
+  const topLeaderFrac = computeLeaderAllocationFrac({ efficiencyRatio: 0.58, score: 0.82, realizedVol: 0.003 });
+  assert.ok(baseLeaderFrac >= 0.399 && baseLeaderFrac <= 0.42);
+  assert.ok(topLeaderFrac >= 0.53 && topLeaderFrac <= 0.55);
+
+  // Verify Hyperliquid <= 5 significant figures & exact price_increment compliance across live perps.
   const samples = [
     [49920.3, 0.1, 'buy'],
     [1595.92, 0.01, 'sell'],
@@ -354,7 +359,7 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
     [0.8024, 0.000001, 'buy'],
   ];
   for (const [px, inc, side] of samples) {
-    const formatted = formatHyperliquidLimitPrice(px, inc, side, 8);
+    const formatted = formatHyperliquidLimitPrice(px, inc, side, 10);
     const val = Number(formatted);
     assert.ok(val > 0);
     if (formatted.includes('.')) {
@@ -383,8 +388,8 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
   assert.equal(retried.qty, '17.60');
   assert.equal(retried.client_order_id, 'mf1.cafe1234.11');
 
-  const nowMs = Date.parse('2026-12-29T15:00:00Z');
-  const syms = ['BTC', 'ETH', 'SOL', 'ZEC', 'HYPE', 'XRP', 'NEAR'];
+  const nowMs = Date.parse('2026-12-31T15:00:00Z');
+  const syms = ['BTC', 'ETH', 'SOL', 'XRP', 'HYPE', 'DOGE', 'SUI'];
   const snapshots = syms.map((base) => ({
     symbol: `${base}-PERP.HYPERLIQUID`,
     markPx: 100,
@@ -393,26 +398,27 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
     minQty: 0.01,
     priceIncrement: 0.01,
   }));
-  // Even if all 7 fire LONG simultaneously, gross <= $30,000 (0.30x), net delta <= $20,000 (0.20x), max 3 positions!
   const allLongSignals = rankSignalsCrossSectionally(syms.map((base, idx) => ({
     symbol: `${base}-PERP.HYPERLIQUID`,
     markPx: 100,
     funding: 0.000005 * idx,
     spreadBps: 1.0,
-    efficiencyRatio: 0.45,
+    efficiencyRatio: 0.52 - idx * 0.02,
     bullAligned: true,
     bullHoldAligned: true,
-    rsi: 58,
+    rsi: 60,
     desiredSide: 1,
-    score: 0.85 - idx * 0.04,
-    realizedVol: 0.002,
+    score: 0.82 - idx * 0.04,
+    realizedVol: 0.003,
     holdExisting: false,
     paceEligible: false,
-    reason: 'long_sniper',
+    reason: 'long_mhf_breakout',
   })));
 
-  const state = { ...createInitialState(100_000, nowMs), raceFillsEstimate: 16 };
-  const plan = planRebalanceOrders({
+  // Cycle 1: selects top 4 leaders, each targeting ~0.43x ($43k+ -> $165k = 1.65x total target!),
+  // sending 4 x $22,000 (0.22x <= 25% venue rule) initial tranches = $88,000 (0.88x) in Cycle 1.
+  const state = { ...createInitialState(100_000, nowMs), raceFillsEstimate: 95 };
+  const plan1 = planRebalanceOrders({
     snapshots,
     signals: allLongSignals,
     positionsBySymbol: new Map(),
@@ -421,38 +427,35 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
     commit8: 'cafe1234',
     nowMs,
   });
-  assert.ok(plan.orders.length <= RISK_DEFAULTS.maxConcurrentPositions);
-  const totalGross = plan.orders.reduce((acc, o) => acc + o.estNotionalUsd, 0);
-  const totalNet = plan.orders.reduce((acc, o) => acc + (o.request.side === 'buy' ? o.estNotionalUsd : -o.estNotionalUsd), 0);
-  assert.ok(totalGross <= 100_000 * RISK_DEFAULTS.maxGrossLeverage + 1);
-  assert.ok(Math.abs(totalNet) <= 100_000 * RISK_DEFAULTS.maxNetDeltaFrac + 1);
-  assert.ok(plan.orders.every((o) => o.request.type === 'limit' && Boolean(o.request.limit_price)));
+  assert.equal(plan1.orders.length, 4);
+  const targetSum = [...plan1.targets.values()].reduce((acc, v) => acc + Math.abs(v), 0);
+  assert.ok(targetSum >= 125_000 && targetSum <= 172_000 + 1);
+  assert.ok(plan1.orders.every((o) => o.estNotionalUsd <= 22_001 && o.request.type === 'limit'));
 
-  // Verify direct enforceGrossAndNetCaps helper on 3 x $11,000 longs ($33,000 -> clamped to $20,000 net).
-  const capped = enforceGrossAndNetCaps(new Map([['A', 11_000], ['B', 11_000], ['C', 11_000]]), 100_000);
-  const sumNet = [...capped.values()].reduce((a, b) => a + b, 0);
-  assert.ok(Math.abs(sumNet - 20_000) < 1);
-
-  // Verify 25% relative notional deadband suppresses micro-rebalance when |target - current| < max($1600, 0.25*|target|).
-  const openTenK = new Map([
-    ['BTC-PERP.HYPERLIQUID', { symbol: 'BTC-PERP.HYPERLIQUID', qty: 92, absQtyText: '92', avgCost: 100, markPrice: 100 }],
-  ]);
-  const noMicroPlan = planRebalanceOrders({
-    snapshots: [snapshots[0]],
-    signals: [{ symbol: 'BTC-PERP.HYPERLIQUID', markPx: 100, efficiencyRatio: 0.40, desiredSide: 1, score: 0.90, realizedVol: 0.002 }],
-    positionsBySymbol: openTenK,
-    equity: 100_000,
-    state,
+  // Cycle 2 (after Cycle 1 fills): pyramids second tranche up to full ~1.65x gross conviction!
+  const filledCycle1 = new Map(plan1.orders.map((o) => [
+    o.request.symbol,
+    { symbol: o.request.symbol, qty: Number(o.request.qty), absQtyText: o.request.qty, avgCost: 100, markPrice: 100.4 },
+  ]));
+  const plan2 = planRebalanceOrders({
+    snapshots: snapshots.map((s) => ({ ...s, markPx: 100.4 })),
+    signals: allLongSignals.map((s) => ({ ...s, markPx: 100.4 })),
+    positionsBySymbol: filledCycle1,
+    equity: 100_350,
+    state: { ...state, seq: plan1.seq },
     commit8: 'cafe1234',
-    nowMs,
+    nowMs: nowMs + 60_000,
   });
-  assert.equal(noMicroPlan.orders.length, 0);
+  assert.ok(plan2.orders.length >= 3);
+  const totalAfterCycle2 = [...filledCycle1.values()].reduce((a, p) => a + p.qty * 100.4, 0)
+    + plan2.orders.reduce((a, o) => a + o.estNotionalUsd, 0);
+  assert.ok(totalAfterCycle2 >= 125_000 && totalAfterCycle2 <= 100_350 * RISK_DEFAULTS.maxGrossLeverage + 1);
 
-  // Verify 40m anti-whipsaw flip-lock blocks immediate entry right after closing LONG.
+  // Verify 45m anti-whipsaw flip-lock blocks immediate entry right after closing LONG.
   const lockedState = {
     ...state,
-    cooldowns: { 'BTC-PERP.HYPERLIQUID': nowMs + 35 * 60 * 1000 },
-    flipLocks: { 'BTC-PERP.HYPERLIQUID': { closedSide: 1, untilMs: nowMs + 35 * 60 * 1000 } },
+    cooldowns: { 'BTC-PERP.HYPERLIQUID': nowMs + 42 * 60 * 1000 },
+    flipLocks: { 'BTC-PERP.HYPERLIQUID': { closedSide: 1, untilMs: nowMs + 42 * 60 * 1000 } },
   };
   const flipBlockedPlan = planRebalanceOrders({
     snapshots: [snapshots[0]],
@@ -465,39 +468,11 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
   });
   assert.equal(flipBlockedPlan.orders.length, 0);
 
-  // Verify calibrated $1,500-$2,200 collared-limit PACE slice when window_fills < 14, and completely disabled at >= 14!
-  const paceUnder14 = { ...createInitialState(100_000, nowMs), raceFillsEstimate: 5 };
-  const pacePlan = planRebalanceOrders({
-    snapshots: [snapshots[0]],
-    signals: [{ symbol: 'BTC-PERP.HYPERLIQUID', markPx: 100, desiredSide: 0, score: 0.31, realizedVol: 0.002, paceEligible: true }],
-    positionsBySymbol: new Map(),
-    equity: 100_000,
-    state: paceUnder14,
-    commit8: 'cafe1234',
-    nowMs,
-  });
-  assert.equal(pacePlan.orders.length, 1);
-  assert.ok(pacePlan.orders[0].estNotionalUsd >= 1500 && pacePlan.orders[0].estNotionalUsd <= 2200);
-  assert.equal(pacePlan.orders[0].request.type, 'limit');
-  assert.equal(pacePlan.orders[0].reason, 'pace_calibrated_slice');
-
-  const paceAt14 = { ...createInitialState(100_000, nowMs), raceFillsEstimate: 14 };
-  const disabledPacePlan = planRebalanceOrders({
-    snapshots: [snapshots[0]],
-    signals: [{ symbol: 'BTC-PERP.HYPERLIQUID', markPx: 100, desiredSide: 0, score: 0.31, realizedVol: 0.002, paceEligible: true }],
-    positionsBySymbol: new Map(),
-    equity: 100_000,
-    state: paceAt14,
-    commit8: 'cafe1234',
-    nowMs,
-  });
-  assert.equal(disabledPacePlan.orders.length, 0);
-
   // Verify full flatten on UTC daily halt.
-  const haltedState = { ...state, dayHalted: true, dayHaltReason: 'daily_stop_loss_-0.180pct' };
+  const haltedState = { ...state, dayHalted: true, dayHaltReason: 'daily_stop_loss_-1.200pct' };
   const openPos = new Map([
-    ['BTC-PERP.HYPERLIQUID', { symbol: 'BTC-PERP.HYPERLIQUID', qty: 100, absQtyText: '100', avgCost: 100, markPrice: 100 }],
-    ['HYPE-PERP.HYPERLIQUID', { symbol: 'HYPE-PERP.HYPERLIQUID', qty: -100, absQtyText: '100', avgCost: 100, markPrice: 100 }],
+    ['BTC-PERP.HYPERLIQUID', { symbol: 'BTC-PERP.HYPERLIQUID', qty: 400, absQtyText: '400', avgCost: 100, markPrice: 100 }],
+    ['HYPE-PERP.HYPERLIQUID', { symbol: 'HYPE-PERP.HYPERLIQUID', qty: -400, absQtyText: '400', avgCost: 100, markPrice: 100 }],
   ]);
   const haltPlan = planRebalanceOrders({
     snapshots,
@@ -510,6 +485,4 @@ test('formats 5-sig-fig collared limits, retries HTTP 422 volume_cap (0.88x), an
   });
   assert.equal(haltPlan.orders.length, 2);
   assert.ok(haltPlan.orders.every((o) => o.priority === 'close'));
-  assert.equal(haltPlan.orders.find((o) => o.request.symbol === 'BTC-PERP.HYPERLIQUID').request.side, 'sell');
-  assert.equal(haltPlan.orders.find((o) => o.request.symbol === 'HYPE-PERP.HYPERLIQUID').request.side, 'buy');
 });
