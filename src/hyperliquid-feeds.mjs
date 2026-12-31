@@ -6,7 +6,8 @@ export const PERP_SYMBOL_RE = /^([A-Z0-9]+)-PERP\.HYPERLIQUID$/;
 export const MAX_SPREAD_BPS = 4.5;
 export const PACE_MAX_SPREAD_BPS = 3.0;
 export const DEFAULT_CANDLE_COUNT = 196; // 49h of 15m bars -> exact 15m + 1h + 4h multi-horizon alignment
-export const MAX_ACTIVE_PERPS = 16; // covers BTC, ETH, SOL, XRP, DOGE, HYPE, SUI, AVAX, LINK, AAVE, NEAR, UNI+
+export const MAX_ACTIVE_PERPS = 18; // covers full liquid Hyperliquid perp list (BTC, ETH, SOL, HYPE, SUI, XRP, DOGE, AVAX, LINK, NEAR, UNI, AAVE, ADA, ZEC+)
+const FIFTEEN_MIN_MS = 15 * 60 * 1000;
 
 export function extractPerpBase(symbol) {
   if (typeof symbol !== 'string') return null;
@@ -29,12 +30,14 @@ export function countStepDecimals(stepText) {
   return s.slice(dot + 1).replace(/0+$/, '').length;
 }
 
-export function normalizeInstrument(inst) {
-  const base = extractPerpBase(inst.symbol);
-  const qtyIncrement = Number(inst.qty_increment ?? 0);
-  const minQty = Number(inst.min_qty ?? 0);
-  const priceIncrement = Number(inst.price_increment ?? 0);
+export function normalizeInstrument(inst, allowHeldCloseOnly = false) {
+  const base = extractPerpBase(inst?.symbol);
+  const qtyIncrement = Number(inst?.qty_increment ?? 0);
+  const minQty = Number(inst?.min_qty ?? 0);
+  const priceIncrement = Number(inst?.price_increment ?? 0);
   if (!base || !(qtyIncrement > 0) || !(minQty > 0)) return null;
+  const tradableForOpen = isTradableHyperliquidPerp(inst);
+  if (!tradableForOpen && !allowHeldCloseOnly) return null;
   return {
     symbol: inst.symbol,
     base,
@@ -42,8 +45,11 @@ export function normalizeInstrument(inst) {
     qtyDecimals: countStepDecimals(inst.qty_increment),
     minQty,
     priceIncrement: priceIncrement > 0 ? priceIncrement : null,
+    priceDecimals: countStepDecimals(inst.price_increment),
     multiplier: Number(inst.multiplier ?? 1) || 1,
     shortable: inst.shortable !== false,
+    tradableForOpen,
+    closeOnly: inst.close_only === true || !tradableForOpen,
   };
 }
 
@@ -73,7 +79,7 @@ export async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 15_000) {
   return text ? JSON.parse(text) : {};
 }
 
-export async function discoverActivePerps(baseUrl, apiKey, symbolFilter = null) {
+export async function discoverActivePerps(baseUrl, apiKey, symbolFilter = null, heldSymbols = null) {
   const instruments = [];
   let cursor = '';
   for (let pageIdx = 0; pageIdx < 10; pageIdx += 1) {
@@ -88,9 +94,12 @@ export async function discoverActivePerps(baseUrl, apiKey, symbolFilter = null) 
       headers: { authorization: `Bearer ${apiKey}` },
     }, 20_000);
     for (const item of page.items ?? []) {
-      if (!isTradableHyperliquidPerp(item)) continue;
-      if (symbolFilter && symbolFilter.size > 0 && !symbolFilter.has(item.symbol)) continue;
-      const norm = normalizeInstrument(item);
+      const isHeld = Boolean(heldSymbols?.has(item?.symbol));
+      if (!isHeld) {
+        if (!isTradableHyperliquidPerp(item)) continue;
+        if (symbolFilter && symbolFilter.size > 0 && !symbolFilter.has(item.symbol)) continue;
+      }
+      const norm = normalizeInstrument(item, isHeld);
       if (norm) instruments.push(norm);
     }
     if (!page.next_cursor) break;
@@ -200,22 +209,34 @@ export async function fetchCandles15m(base, count = DEFAULT_CANDLE_COUNT, nowMs 
     if (lastErr) throw lastErr;
     return [];
   }
-  return rows
-    .map((r) => ({
-      t: Number(r.t),
-      o: Number(r.o),
-      h: Number(r.h),
-      l: Number(r.l),
-      c: Number(r.c),
-      v: Number(r.v),
-    }))
-    .filter((r) => Number.isFinite(r.t) && r.c > 0 && r.h > 0 && r.l > 0)
+  const dedupByOpen = new Map();
+  for (const r of rows) {
+    const t = Number(r?.t);
+    const closeTime = Number(r?.T ?? (t + FIFTEEN_MIN_MS - 1));
+    const o = Number(r?.o);
+    const h = Number(r?.h);
+    const l = Number(r?.l);
+    const c = Number(r?.c);
+    const v = Number(r?.v ?? 0);
+    if (!Number.isFinite(t) || !(c > 0) || !(h > 0) || !(l > 0) || !(h >= l)) continue;
+    dedupByOpen.set(t, {
+      t,
+      T: closeTime,
+      o: o > 0 ? o : c,
+      h,
+      l,
+      c,
+      v: Number.isFinite(v) ? v : 0,
+      closed: closeTime < nowMs,
+    });
+  }
+  return [...dedupByOpen.values()]
     .sort((a, b) => a.t - b.t)
     .slice(-count);
 }
 
 export async function fetchMarketSnapshots(baseUrl, apiKey, symbolFilter = null, maxPerps = MAX_ACTIVE_PERPS, heldSymbols = null) {
-  const instruments = await discoverActivePerps(baseUrl, apiKey, symbolFilter);
+  const instruments = await discoverActivePerps(baseUrl, apiKey, symbolFilter, heldSymbols);
   if (instruments.length === 0) return [];
   const ctxs = await fetchHyperliquidMarketCtxs(instruments, maxPerps, heldSymbols);
   const candleResults = await Promise.allSettled(

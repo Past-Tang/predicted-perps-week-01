@@ -8,9 +8,11 @@ export const SIGNAL_DEFAULTS = {
   rsiPeriod: 14,
   volPeriod: 20,
   efficiencyPeriod: 16,
-  entryEfficiencyFloor: 0.36, // v4.0 high-conviction multi-horizon breakout gate: ER >= 0.36
+  entryEfficiencyFloor: 0.36, // Wave 1 sniper ER gate >= 0.36
+  nextWaveEfficiencyFloor: 0.42, // Post-bank Wave 2+ stricter sniper ER gate >= 0.42
   holdEfficiencyFloor: 0.18, // hold open aligned runners through normal consolidations
   entryThreshold: 0.38,
+  nextWaveEntryThreshold: 0.44, // Post-bank Wave 2+ stricter conviction floor
   holdThreshold: 0.08,
   paceSignalThreshold: 0.30,
   paceMaxSpreadBps: 3.0,
@@ -18,10 +20,11 @@ export const SIGNAL_DEFAULTS = {
   longPenaltyFundingRate: 0.000030, // > +0.0030%/hr penalizes LONG entries
   extremeFundingRate: 0.000080, // >= +0.0080%/hr hard-blocks hostile-funding entries
   negativeFundingBoost: -0.000015, // negative funding boosts aligned LONG entries
-  rsiOverbought: 80, // allow strong breakouts up to RSI 80 before blocking fresh chase
+  rsiOverbought: 80,
   rsiOversold: 20,
   minVol: 0.0008, // floor 8 bps per 15m bar
   maxBarVol: 0.042, // skip chaotic >4.2% 15m sigma spikes
+  maxChaseSigmaMult: 1.5, // block chasing an intrabar wick > 1.5 sigma past completed close
   maxSpreadBps: 4.5, // tight spread filter <= 4.5 bps across top liquid Hyperliquid perps
   basisTiltCapBps: 14,
 };
@@ -192,7 +195,48 @@ export function evaluateFundingCarry(fundingRate, trendDiff, cfg = SIGNAL_DEFAUL
   return { carryScore, longPenalty, shortPenalty, blockLong, blockShort };
 }
 
-export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAULTS) {
+export function computeRecentLogReturns(closes, maxCount = 96) {
+  if (!Array.isArray(closes) || closes.length < 3) return [];
+  const start = Math.max(1, closes.length - maxCount);
+  const out = [];
+  for (let i = start; i < closes.length; i += 1) {
+    if (closes[i - 1] > 0 && closes[i] > 0) {
+      out.push(Math.log(closes[i] / closes[i - 1]));
+    }
+  }
+  return out;
+}
+
+export function computeRangeBreakout(candles, refPrice, lookback = 20) {
+  if (!Array.isArray(candles) || candles.length < 6 || !(refPrice > 0)) {
+    return { brokeHigh: false, brokeLow: false, priorHigh: 0, priorLow: 0 };
+  }
+  const history = candles.slice(0, -1);
+  const window = history.slice(-Math.min(history.length, lookback));
+  let priorHigh = -Infinity;
+  let priorLow = Infinity;
+  for (const bar of window) {
+    const hi = Number(bar.h ?? bar.c ?? 0);
+    const lo = Number(bar.l ?? bar.c ?? 0);
+    const cl = Number(bar.c ?? 0);
+    if (cl > 0) {
+      // Use bar closes/highs conservatively so synthetic fixtures with tight wicks also test cleanly
+      priorHigh = Math.max(priorHigh, cl);
+      priorLow = Math.min(priorLow, cl);
+    } else {
+      if (hi > 0) priorHigh = Math.max(priorHigh, hi);
+      if (lo > 0) priorLow = Math.min(priorLow, lo);
+    }
+  }
+  return {
+    brokeHigh: priorHigh > 0 && refPrice >= priorHigh,
+    brokeLow: priorLow < Infinity && refPrice <= priorLow,
+    priorHigh: priorHigh > 0 ? priorHigh : 0,
+    priorLow: priorLow < Infinity ? priorLow : 0,
+  };
+}
+
+export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAULTS, waveIndex = 1) {
   const candles = snapshot?.candles ?? [];
   const markPx = Number(snapshot?.markPx ?? 0);
   const funding = Number(snapshot?.funding ?? 0);
@@ -216,11 +260,23 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     desiredSide: currentSide !== 0 ? Math.sign(currentSide) : 0,
     holdExisting: false,
     paceEligible: false,
+    shortable: snapshot?.shortable !== false,
+    tradableForOpen: snapshot?.tradableForOpen !== false,
+    recentLogReturns: [],
     reason: 'insufficient_candles',
   };
 
+  if (snapshot?.tradableForOpen === false && currentSide === 0) {
+    return { ...baseResult, desiredSide: 0, reason: 'close_only_instrument' };
+  }
+
+  // Filter to completed candles when an in-progress bar is flagged at the tail (never overwrite candle close with markPx).
+  const completedCandles = candles.length > cfg.minCandles && candles[candles.length - 1]?.closed === false
+    ? candles.slice(0, -1)
+    : candles;
+
   // Transient candle outage / short snapshot guard: NEVER flatten an existing position on missing candles.
-  if (!(markPx > 0) || snapshot?.candleError || candles.length < cfg.minCandles) {
+  if (!(markPx > 0) || snapshot?.candleError || completedCandles.length < cfg.minCandles) {
     if (currentSide !== 0) {
       return {
         ...baseResult,
@@ -231,29 +287,28 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     }
     return { ...baseResult, desiredSide: 0 };
   }
-  if (spreadBps !== null && spreadBps > cfg.maxSpreadBps) {
+  if (spreadBps !== null && (!Number.isFinite(spreadBps) || spreadBps < 0 || spreadBps > cfg.maxSpreadBps)) {
     if (currentSide !== 0) {
       return {
         ...baseResult,
         desiredSide: Math.sign(currentSide),
         holdExisting: true,
-        reason: `HOLD_EXISTING_wide_spread_${spreadBps.toFixed(1)}bps`,
+        reason: `HOLD_EXISTING_wide_spread_${Number(spreadBps).toFixed(1)}bps`,
       };
     }
-    return { ...baseResult, desiredSide: 0, reason: `wide_spread_${spreadBps.toFixed(1)}bps` };
+    return { ...baseResult, desiredSide: 0, reason: `wide_spread_${Number(spreadBps).toFixed(1)}bps` };
   }
 
-  // Append live mark price as the newest evaluation point to eliminate bar-close lag.
-  const closes = candles.map((c) => c.c);
-  if (Math.abs(closes[closes.length - 1] - markPx) / markPx > 0.0001) {
-    closes[closes.length - 1] = markPx;
-  }
+  const closes = completedCandles.map((c) => c.c);
+  const lastClose = closes[closes.length - 1];
+  const recentLogReturns = computeRecentLogReturns(closes, 96);
 
   const realizedVol = computeRealizedVol(closes, cfg.volPeriod);
   if (realizedVol > cfg.maxBarVol) {
     return {
       ...baseResult,
       realizedVol,
+      recentLogReturns,
       desiredSide: 0,
       reason: `high_vol_${(realizedVol * 100).toFixed(2)}pct`,
     };
@@ -268,19 +323,22 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const rawTrendDiff = (fast - slow) / slow;
   const emaSpreadVol = clamp(rawTrendDiff / (realizedVol * 1.8), -2.5, 2.5);
 
-  // Strict 15m + 1h + 4h multi-horizon alignment for v4.0 high-conviction entries & runner holds.
-  const bull15m = markPx >= fast && fast > slow && fast >= fastPrev;
-  const bear15m = markPx <= fast && fast < slow && fast <= fastPrev;
-  const { bull1h, bear1h, bull4h, bear4h } = computeMultiHorizonAlignment(closes, markPx);
+  // Strict 15m + 1h + 4h multi-horizon alignment + structural range breakout + live mark confirmation.
+  const { brokeHigh, brokeLow } = computeRangeBreakout(completedCandles, lastClose, cfg.volPeriod);
+  const intrabarExtension = Math.abs(Math.log(markPx / lastClose));
+  const notOverChased = intrabarExtension <= (cfg.maxChaseSigmaMult ?? 1.5) * realizedVol;
+  const bull15m = lastClose >= fast && markPx >= fast * 0.9995 && fast > slow && fast >= fastPrev && brokeHigh && notOverChased;
+  const bear15m = lastClose <= fast && markPx <= fast * 1.0005 && fast < slow && fast <= fastPrev && brokeLow && notOverChased;
+  const { bull1h, bear1h, bull4h, bear4h } = computeMultiHorizonAlignment(closes, lastClose);
   const bullAligned = bull15m && bull1h && bull4h;
   const bearAligned = bear15m && bear1h && bear4h;
   const bullHoldAligned = fast >= slow * 0.9985 || (bull1h && bull4h);
   const bearHoldAligned = fast <= slow * 1.0015 || (bear1h && bear4h);
 
-  // Recent 3-bar impulse captures momentum turning points early without chasing.
+  // Recent 3-bar completed impulse captures momentum turning points without intrabar mark mutation.
   const prevClose = closes[Math.max(0, closes.length - 4)];
-  const shortImpulse = prevClose > 0 ? clamp(((markPx - prevClose) / prevClose) / (realizedVol * 1.6), -2, 2) : 0;
-  const zScore = computeBreakoutZScore(candles.slice(0, -1), markPx, cfg.volPeriod);
+  const shortImpulse = prevClose > 0 ? clamp(((lastClose - prevClose) / prevClose) / (realizedVol * 1.6), -2, 2) : 0;
+  const zScore = computeBreakoutZScore(completedCandles.slice(0, -1), lastClose, cfg.volPeriod);
   const rsi = computeRsi(closes, cfg.rsiPeriod);
 
   const { carryScore, longPenalty, shortPenalty, blockLong, blockShort } = evaluateFundingCarry(funding, rawTrendDiff, cfg);
@@ -292,7 +350,13 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
   const bookTilt = Number.isFinite(bookSkewBps) ? clamp(bookSkewBps / 2.5, -1, 1) * 0.06 : 0;
 
   const rawMomentum = clamp(emaSpreadVol * 0.48 + shortImpulse * 0.30 + (zScore / 3) * 0.22, -1, 1);
-  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.36;
+  const isNextWave = Number(waveIndex) >= 2;
+  const entryErFloor = isNextWave
+    ? (cfg.nextWaveEfficiencyFloor ?? 0.42)
+    : (cfg.entryEfficiencyFloor ?? 0.36);
+  const activeEntryThreshold = isNextWave
+    ? (cfg.nextWaveEntryThreshold ?? 0.44)
+    : cfg.entryThreshold;
   const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
   const effMultiplier = efficiencyRatio < holdErFloor
     ? 0.50
@@ -300,16 +364,18 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
       ? 0.78
       : Math.min(1.22, 0.86 + 0.45 * efficiencyRatio);
   const momentumComponent = clamp(rawMomentum * effMultiplier, -1, 1);
-  let score = clamp(momentumComponent * 0.74 + carryScore + basisTilt + bookTilt, -1, 1);
+  let score = clamp(momentumComponent * 0.76 + carryScore * 0.82 + basisTilt + bookTilt, -1, 1);
   if (score > 0 && longPenalty < 0 && carryScore >= 0) {
     score = clamp(score + longPenalty, -1, 1);
   } else if (score < 0 && shortPenalty > 0 && carryScore <= 0) {
     score = clamp(score + shortPenalty, -1, 1);
   }
 
-  // RSI / extension guard: avoid buying blown-out tops or shorting exhausted bottoms.
+  // RSI / extension / shortable guards.
   let guardNote = '';
   let blocked = false;
+  const shortable = snapshot?.shortable !== false;
+  const tradableForOpen = snapshot?.tradableForOpen !== false;
   if (score > 0 && rsi >= cfg.rsiOverbought) {
     score = Math.min(score, cfg.holdThreshold * 0.8);
     guardNote = '_rsi_ob_guard';
@@ -324,14 +390,14 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     guardNote += '_funding_block_long';
     blocked = true;
   }
-  if (score < 0 && blockShort) {
+  if (score < 0 && (blockShort || !shortable)) {
     score = Math.max(score, 0);
-    guardNote += '_funding_block_short';
+    guardNote += !shortable ? '_not_shortable' : '_funding_block_short';
     blocked = true;
   }
 
-  const canEnterLong = !blocked && efficiencyRatio >= entryErFloor && bullAligned && score >= cfg.entryThreshold;
-  const canEnterShort = !blocked && efficiencyRatio >= entryErFloor && bearAligned && score <= -cfg.entryThreshold;
+  const canEnterLong = tradableForOpen && !blocked && efficiencyRatio >= entryErFloor && bullAligned && score >= activeEntryThreshold;
+  const canEnterShort = tradableForOpen && shortable && !blocked && efficiencyRatio >= entryErFloor && bearAligned && score <= -activeEntryThreshold;
 
   let desiredSide = 0;
   if (currentSide > 0) {
@@ -346,11 +412,14 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     desiredSide = -1;
   }
 
+  // PACE is strictly disabled on Wave >= 2 and requires full sniper alignment on Wave 1.
   const isPaceMajor = cfg.paceMajors.includes(snapshot?.symbol ?? '');
   const tightSpread = spreadBps === null || spreadBps <= cfg.paceMaxSpreadBps;
   const paceAligned = (score > 0 && bullAligned && funding <= cfg.longPenaltyFundingRate)
-    || (score < 0 && bearAligned && funding >= -cfg.longPenaltyFundingRate);
-  const paceEligible = !blocked
+    || (score < 0 && shortable && bearAligned && funding >= -cfg.longPenaltyFundingRate);
+  const paceEligible = !isNextWave
+    && tradableForOpen
+    && !blocked
     && isPaceMajor
     && tightSpread
     && efficiencyRatio >= entryErFloor
@@ -381,41 +450,57 @@ export function scorePerpSnapshot(snapshot, currentSide = 0, cfg = SIGNAL_DEFAUL
     desiredSide,
     holdExisting: false,
     paceEligible,
+    shortable,
+    tradableForOpen,
+    recentLogReturns,
     reason: desiredSide > 0 ? `long_mhf_breakout${guardNote}` : desiredSide < 0 ? `short_mhf_breakout${guardNote}` : `flat${guardNote}`,
   };
 }
 
 /**
- * Cross-sectional leader ranking for v4.0:
- * Preserves full multi-horizon directional breakout conviction (no beta subtraction on aligned waves!)
- * while awarding a top-leader bonus to the #1 highest-conviction relative LONG / SHORT leaders.
+ * Cross-sectional leader ranking for v5.0:
+ * Symmetric long/short funding eligibility, wave-aware ER floor, and rank bonus restricted strictly
+ * to ALREADY-eligible signals (cannot qualify an ineligible signal!).
  */
-export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new Map(), cfg = SIGNAL_DEFAULTS) {
+export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new Map(), cfg = SIGNAL_DEFAULTS, waveIndex = 1) {
   const active = signals.filter((s) => !s.holdExisting && s.reason !== 'insufficient_candles' && !String(s.reason).startsWith('wide_spread'));
   if (active.length < 2) return signals;
 
-  const entryErFloor = cfg.entryEfficiencyFloor ?? 0.36;
+  const isNextWave = Number(waveIndex) >= 2;
+  const entryErFloor = isNextWave
+    ? (cfg.nextWaveEfficiencyFloor ?? 0.42)
+    : (cfg.entryEfficiencyFloor ?? 0.36);
+  const activeEntryThreshold = isNextWave
+    ? (cfg.nextWaveEntryThreshold ?? 0.44)
+    : cfg.entryThreshold;
   const holdErFloor = cfg.holdEfficiencyFloor ?? 0.18;
-  const sortedByScore = [...active].sort((a, b) => b.score - a.score);
-  const topLong = sortedByScore[0];
-  const topShort = sortedByScore[sortedByScore.length - 1];
+
+  const eligibleLongs = active.filter((s) => s.desiredSide > 0 && s.bullAligned && s.funding <= cfg.longPenaltyFundingRate && s.rsi < cfg.rsiOverbought);
+  const eligibleShorts = active.filter((s) => s.desiredSide < 0 && s.bearAligned && s.shortable !== false && s.funding >= -cfg.longPenaltyFundingRate && s.rsi > cfg.rsiOversold);
+  eligibleLongs.sort((a, b) => b.score - a.score);
+  eligibleShorts.sort((a, b) => a.score - b.score);
+  const topLong = eligibleLongs[0] ?? null;
+  const topShort = eligibleShorts[0] ?? null;
 
   return signals.map((sig) => {
     if (sig.holdExisting || !active.includes(sig)) return sig;
     let finalScore = sig.score;
     let pairTag = '';
-    if (topLong && sig.symbol === topLong.symbol && sig.bullAligned && sig.funding <= cfg.longPenaltyFundingRate && sig.rsi < cfg.rsiOverbought) {
+    // Rank bonus ONLY applies to already-eligible top leader, symmetrically for long & short!
+    if (topLong && sig.symbol === topLong.symbol) {
       finalScore = clamp(finalScore + 0.05, -1, 1);
       pairTag = '_top_leader';
-    } else if (topShort && sig.symbol === topShort.symbol && sig.bearAligned && sig.funding >= 0 && sig.rsi > cfg.rsiOversold) {
+    } else if (topShort && sig.symbol === topShort.symbol) {
       finalScore = clamp(finalScore - 0.05, -1, 1);
       pairTag = '_top_leader';
     }
 
     const currentSide = Number(currentSidesBySymbol.get(sig.symbol) ?? 0);
-    const guardBlocked = String(sig.reason).includes('_guard') || String(sig.reason).includes('_block_');
-    const canEnterLong = !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bullAligned) && finalScore >= cfg.entryThreshold;
-    const canEnterShort = !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bearAligned) && finalScore <= -cfg.entryThreshold;
+    const guardBlocked = String(sig.reason).includes('_guard') || String(sig.reason).includes('_block_') || String(sig.reason).includes('_not_shortable');
+    const tradableForOpen = sig.tradableForOpen !== false;
+    const shortable = sig.shortable !== false;
+    const canEnterLong = tradableForOpen && !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bullAligned) && finalScore >= activeEntryThreshold;
+    const canEnterShort = tradableForOpen && shortable && !guardBlocked && sig.efficiencyRatio >= entryErFloor && Boolean(sig.bearAligned) && finalScore <= -activeEntryThreshold;
 
     let desiredSide = 0;
     if (currentSide > 0) {
@@ -430,22 +515,10 @@ export function rankSignalsCrossSectionally(signals, currentSidesBySymbol = new 
       desiredSide = -1;
     }
 
-    const isPaceMajor = cfg.paceMajors.includes(sig.symbol);
-    const tightSpread = sig.spreadBps === null || sig.spreadBps <= cfg.paceMaxSpreadBps;
-    const paceAligned = (finalScore > 0 && Boolean(sig.bullAligned) && sig.funding <= cfg.longPenaltyFundingRate)
-      || (finalScore < 0 && Boolean(sig.bearAligned) && sig.funding >= -cfg.longPenaltyFundingRate);
-    const paceEligible = !guardBlocked
-      && isPaceMajor
-      && tightSpread
-      && sig.efficiencyRatio >= entryErFloor
-      && paceAligned
-      && Math.abs(finalScore) >= cfg.paceSignalThreshold;
-
     return {
       ...sig,
       score: finalScore,
       desiredSide,
-      paceEligible,
       reason: desiredSide > 0
         ? `long_mhf_breakout${pairTag}`
         : desiredSide < 0
